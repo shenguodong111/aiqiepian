@@ -166,6 +166,15 @@ public class PipelineServiceImpl implements PipelineService {
         s.setAnalyzeStatus("RUNNING");
         sessionMapper.updateById(s);
 
+        // 房间模板=「全程切片」时连分析引擎都不叫：筛段、评分、拼接正是这一档明确不要的事，
+        // 跑一遍 ffmpeg/Whisper 只是白等十几分钟，最后还要把结果全部丢掉。
+        File wholeSource = existingFile(s.getFilePath());
+        LiveRoom wholeRoom = s.getRoomId() == null ? null : liveRoomMapper.selectById(s.getRoomId());
+        if (wholeSource != null && wholeRoom != null
+                && "full".equals(nvl(wholeRoom.getAnalyzeTemplate()).trim())) {
+            return applyWholeRecording(s, wholeSource);
+        }
+
         List<Clip> clips = analyzer.analyze(s);
         String dir = settings.getStr("media_dir", "./media");
 
@@ -222,10 +231,67 @@ public class PipelineServiceImpl implements PipelineService {
         return accepted;
     }
 
+    /**
+     * 全程切片模板：一场录像 = 一条稿件。不筛段、不拼接、不烧字幕，也不产候选片段——
+     * 这一档要的就是"整场原样发出去"，片段列表对它没有意义。
+     */
+    private List<Clip> applyWholeRecording(RecordingSession s, File source) {
+        // 切到全程模板之前分析出来的旧候选已经不代表这场录像的产物，清掉免得和整场稿件混在一起看
+        dropStaleClips(s);
+        makeWholeWork(s, source);
+        s.setAnalyzeStatus("DONE");
+        sessionMapper.updateById(s);
+        PipelineJob job = activeJob("ANALYZE", "session", s.getId());
+        if (job != null) {
+            job.setLog(nvl(job.getLog()) + "；房间模板是「全程切片」：整场录像直接出一条稿件，未做筛段与剪辑");
+            jobMapper.updateById(job);
+        }
+        log.info("会话 {} 按「全程切片」模板处理：整场 {} 秒出一条稿件，不筛不切", s.getId(), nz(s.getRecordedSec()));
+        return new ArrayList<>();
+    }
+
+    /**
+     * 整场录像作品：clip_id 留空，source_path 直指原始录制文件，渲染端据此走"源文件整条即成片"，
+     * 不进逐片段剪切分支（几十分钟的录像重编码一遍毫无收益，画面也不烧字）。
+     */
+    private void makeWholeWork(RecordingSession s, File source) {
+        // 同一场录像只允许一条整场稿件：ANALYZE 因进程重启被补排时不该再发一条
+        long existingWhole = workMapper.selectCount(Wrappers.<Work>lambdaQuery()
+                .isNull(Work::getClipId)
+                .eq(Work::getSourcePath, source.getAbsolutePath()));
+        if (existingWhole > 0) {
+            log.info("会话 {} 的整场录像稿件已存在（work 已建过），本次不重复创建", s.getId());
+            return;
+        }
+        String roomName = s.getRoomName() != null && !s.getRoomName().isBlank() ? s.getRoomName() : "直播";
+        Work w = new Work();
+        w.setRoomId(s.getRoomId());
+        w.setRoomName(s.getRoomName());
+        w.setTitle(shortRoomLabel(roomName) + " 整场直播回放");
+        w.setDescription("");
+        w.setTags(resolveTags(s.getRoomId()));
+        w.setSubtitleEnabled(false);
+        w.setSubtitleStyle("none");
+        w.setAspectRatio("16:9");
+        w.setStatus("DRAFT");
+        w.setScore(null); // 没有片段，就没有精彩度评分：机审对这类作品只看敏感词，不按分数卡
+        w.setDurationSec(nz(s.getRecordedSec()));
+        w.setOutputPath(null);
+        w.setSourcePath(source.getAbsolutePath());
+        LocalDateTime now = LocalDateTime.now();
+        w.setCreatedAt(now);
+        w.setUpdatedAt(now);
+        workMapper.insert(w);
+        w.setCoverPath(settings.getStr("media_dir", "./media") + "/covers/work_" + w.getId() + "_cover.jpg");
+        workMapper.updateById(w);
+        addJob("RENDER", "work", w.getId());
+        log.info("整场录像作品已创建 work={} 源={} 约 {}s session={}",
+                w.getId(), source.getName(), nz(s.getRecordedSec()), s.getId());
+    }
+
     /** 一条已入库/已收下片段的指纹（frames 为逐秒 dHash 序列） */
     private record KnownClip(Long clipId, Long sessionId, long[] frames) {
     }
-
     /** 命中重复：被重复的那个片段 + 对齐结果 */
     private record DupHit(KnownClip clip, ClipFingerprint.Match match) {
     }
@@ -378,7 +444,7 @@ public class PipelineServiceImpl implements PipelineService {
     }
 
     /**
-     * 自动高光集锦：按录制总时长推导目标时长（clamp(recorded/3, 5min, 20min)），
+     * 自动高光集锦：目标时长 = 录制总时长的三分之一（不设上限，短录制按原片六成保底），
      * 从候选片段按评分降序贪心选段直至累计时长触顶，再按时间顺序拼成区间清单，
      * 建一个集锦作品交给 RENDER job 走 {@code RealRenderer} 的 concat 渲染。
      */
@@ -392,8 +458,10 @@ public class PipelineServiceImpl implements PipelineService {
         int recorded = s.getRecordedSec() != null && s.getRecordedSec() > 0
                 ? s.getRecordedSec()
                 : clips.stream().mapToInt(c -> c.getEndSec() == null ? 0 : c.getEndSec()).max().orElse(0);
-        // 集锦目标：录制/3，最短 5min、最长 20min，但短录制不能倒挂要求比原片还长的集锦
-        int target = (int) Math.min(1200, Math.max(recorded / 3.0, Math.min(300, recorded * 0.6)));
+        // 集锦目标 = 录制时长的三分之一，**不设上限**：两小时的录像就该能拼出四十分钟的集锦，
+        // 原来钳在 20 分钟等于"录多久都只给看 20 分钟"，长录制里后面的高光直接被丢掉。
+        // 短录制另有一个下限（原片的六成），避免出现"4 分钟的录制要求拼 5 分钟集锦"的倒挂。
+        int target = (int) Math.min(recorded, Math.max(recorded / 3.0, Math.min(300, recorded * 0.6)));
 
         // 评分降序选段（集锦优先高分），累计到目标时长即收尾（最后一段允许略微超一点）
         List<Clip> byScore = new ArrayList<>(clips);
@@ -686,8 +754,13 @@ public class PipelineServiceImpl implements PipelineService {
         // 三门条件：全局自动发布 && 房间自动发布（查不到房间按默认开处理）&& 发布账号已绑定
         if (!settings.getBool("auto_publish", true)) return false;
         if (settings.getJson(SettingsServiceImpl.KEY_PUBLISH_ACCOUNT, PublishAccount.class) == null) return false;
-        Clip clip = w == null || w.getClipId() == null ? null : clipMapper.selectById(w.getClipId());
-        LiveRoom room = clip == null || clip.getRoomId() == null ? null : liveRoomMapper.selectById(clip.getRoomId());
+        // 房间优先取作品自己的 room_id：整场录像稿件没有片段，只能靠它，否则这一开关对这类作品形同虚设
+        Long roomId = w == null ? null : w.getRoomId();
+        if (roomId == null && w != null && w.getClipId() != null) {
+            Clip clip = clipMapper.selectById(w.getClipId());
+            roomId = clip == null ? null : clip.getRoomId();
+        }
+        LiveRoom room = roomId == null ? null : liveRoomMapper.selectById(roomId);
         return room == null || !Boolean.FALSE.equals(room.getAutoPublish());
     }
 

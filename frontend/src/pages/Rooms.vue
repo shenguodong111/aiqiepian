@@ -321,6 +321,9 @@ onMounted(() => { load(); loadOverview() })
         <select class="input" v-model="modal.form.analyze_template">
           <option v-for="(label, k) in ANALYZE_TEMPLATES" :key="k" :value="k">{{ label }}</option>
         </select>
+        <span class="hint" style="font-size:11px">
+          精彩片段 / 高光集锦：AI 筛出高光片段并拼成成片；全程切片：不筛段、不剪辑、不烧字幕，整场录像原样出一条稿件。
+        </span>
       </label>
       <label class="field"><span>发布标签（逗号分隔，发布到 B站 时自动作为话题带上）</span>
         <input class="input" v-model="modal.form.publish_tags" placeholder="电子竞技,DOTA2,刀塔" />

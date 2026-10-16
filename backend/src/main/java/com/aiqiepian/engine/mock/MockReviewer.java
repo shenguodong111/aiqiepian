@@ -29,6 +29,12 @@ public class MockReviewer implements Reviewer {
             return new ReviewDecision("AUTO_REJECT", 99, "命中敏感词黑名单「" + hit + "」，自动拒绝");
         }
 
+        // 整场录像稿件（房间模板「全程切片」）没有片段，也就没有精彩度评分。
+        // 拿"缺评分"当 0 分去卡自动拒绝线，会把主播明确要求原样发布的整场录像直接判成拒绝。
+        if (work.getClipId() == null) {
+            return new ReviewDecision("AUTO_PASS", 90, "整场录像不参与精彩度评分，只查敏感词，按通过处理");
+        }
+
         if (score >= rules.getAutoPassScore()) {
             return new ReviewDecision("AUTO_PASS", confidence,
                     "评分 " + score + " 达到自动通过线 " + rules.getAutoPassScore());

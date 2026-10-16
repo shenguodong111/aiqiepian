@@ -85,6 +85,20 @@ public class RealRenderer implements Renderer {
 
         double len = FfmpegSupport.probeDuration(source);
         Clip clip = work.getClipId() == null ? null : clipMapper.selectById(work.getClipId());
+
+        // 整场录像作品（房间模板「全程切片」）：没有片段区间、不烧字幕，源文件整条就是成片。
+        // 这里用流拷贝重封装而不是重编码：几十分钟的录像再压一遍只让审片多等十几分钟，画面还更糊。
+        if (clip == null && work.getSourcePath() != null && !work.getSourcePath().isBlank()) {
+            boolean wholeOk = len > 0 && renderPureCopy(source, out, 0, len);
+            if (!wholeOk) wholeOk = copyWhole(source, out);
+            if (!wholeOk) {
+                log.error("整场录像成片失败，work={} 源={}", work.getId(), source.getAbsolutePath());
+                return new RenderResult(out.toString());
+            }
+            makeCover(out.toFile(), source, work, dir, 0, len > 0 ? len : 6, len);
+            return new RenderResult(out.toString());
+        }
+
         double start = clip == null || clip.getStartSec() == null ? 0 : Math.max(0, clip.getStartSec());
         double dur = 15;
         if (clip != null && clip.getEndSec() != null && clip.getStartSec() != null
@@ -144,7 +158,9 @@ public class RealRenderer implements Renderer {
         File source;
         double start = 0;
         double dur = 6;
-        if (work.getReelSegments() != null && !work.getReelSegments().isBlank()) {
+        boolean reel = work.getReelSegments() != null && !work.getReelSegments().isBlank();
+        boolean wholeRecording = !reel && work.getSourcePath() != null && !work.getSourcePath().isBlank();
+        if (reel) {
             source = existing(work.getSourcePath());
             List<int[]> segs = parseSegments(work.getReelSegments());
             if (!segs.isEmpty()) {
@@ -162,12 +178,20 @@ public class RealRenderer implements Renderer {
         }
         File workFile = existing(work.getOutputPath());
         double srcLen = source == null ? -1 : FfmpegSupport.probeDuration(source);
+        // 整场录像作品：封面取这一场的中点，而不是开播头几秒（往往是黑屏或人还没坐定）
+        if (wholeRecording && srcLen > 0) {
+            start = 0;
+            dur = srcLen;
+        }
         makeCover(workFile, source, work, dir, start, dur, srcLen);
     }
 
     /** clip 文件（若分析真实产出过）优先，否则回到会话原始录制文件 */
     private File resolveSource(Work work) {
-        if (work.getClipId() == null) return null;
+        if (work.getClipId() == null) {
+            // 整场录像作品没有片段，录制文件本身就在 source_path 上
+            return existing(work.getSourcePath());
+        }
         Clip clip = clipMapper.selectById(work.getClipId());
         if (clip == null) return null;
         File f = existing(clip.getFilePath());
