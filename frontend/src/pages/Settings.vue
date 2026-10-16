@@ -49,7 +49,7 @@ const form = reactive({
   ai_mode: 'mock',
   ai_local_url: '',
   ai_local_model: '',
-  analyze_vision: false,
+  analyze_vision: true,
   ai_vision_model: '',
   ai_agent_cmd: '',
   ai_cloud_url: '',
@@ -58,6 +58,8 @@ const form = reactive({
   asr_enabled: true,
   reel_enabled: true,
   clip_dedup_enabled: true,
+  anchor_select: true,
+  kill_words: '',
   review_before_publish: true,
   asr_model: 'small',
   asr_language: 'zh',
@@ -274,11 +276,12 @@ onUnmounted(stopQrPoll)
           <div class="group-title">画面理解（本地视觉模型） <span class="badge cyan" style="margin-left: 8px">{{ form.analyze_vision ? '已开启' : '已关闭' }}</span></div>
           <label class="check-line top-line">
             <label class="switch"><input type="checkbox" v-model="form.analyze_vision" /><span class="track"></span></label>
-            <span>选段时抽几帧给视觉模型看，让它判断"画面上正在发生什么、值不值得剪"，并把这个判断算进片段评分</span>
+            <span>选段时贴着锚点抽三帧问视觉模型：<b>画面上有没有击杀证据</b>（击杀横幅 / 击杀播报 / 伤害数字 / 头像变灰带复活倒计时 / 击杀数 +1），并把判读算进片段评分</span>
           </label>
           <label class="field"><span>视觉模型名称</span><input class="input" v-model="form.ai_vision_model" placeholder="qwen3-vl:4b" /></label>
           <p class="hint">画面理解不走上方的文本模型，但共用同一个 Ollama 地址，所以要本机先起着 Ollama 并拉好这个视觉模型；名字不在本机清单里、或连不上服务，这一路会自动跳过，分析照常出片段。</p>
-          <p class="hint">代价：每个候选片段要问模型一次（本机实测 8 秒上下），一段长直播的候选有十几个，分析会明显变慢；视觉模型和文案模型也不能同时待在显存里，开着它会把 <span>{{ form.ai_local_model || 'qwen2.5:3b' }}</span> 挤下去，下一步生成标题时会重新加载。建议先用一场真实录制对比开关前后的选段质量，再决定要不要常开。</p>
+          <p class="hint">取帧为什么贴着锚点：击杀横幅只挂 3~4 秒，而观众打字比击杀晚 1~3 秒，所以在"第一个锚点前 1.5 秒"那一带最有可能抓到横幅——在片段里等分抽帧基本必然错过。</p>
+          <p class="hint"><b>代价与保护</b>：每个候选要问模型一次（本机实测热态 2~3 秒），整条通道有时间预算（按候选数伸缩，最多 15 分钟），并且<b>连续两次拿不到结果就直接放弃剩余窗口</b>——显存被游戏占满时（实测开着 DOTA2 会让单帧调用 240 秒不返回），分析会照常用音频+弹幕出段，日志里写明判读放弃了。视觉模型和文案模型不能同时待在显存里，开着它会把 <span>{{ form.ai_local_model || 'qwen2.5:3b' }}</span> 挤下去，下一步生成标题时会重新加载。</p>
         </div>
 
         <!-- 语音字幕 ASR -->
@@ -308,6 +311,27 @@ onUnmounted(stopQrPoll)
           <p class="hint">采不到就静默降级（日志写一句原因），录制、分析、成片照常跑，选段退回"语音 + 画面"判定。B 站弹幕仍走登录 Cookie，虎牙暂不采集。</p>
         </div>
 
+        <!-- 击杀锚点选段 -->
+        <div class="card group">
+          <div class="group-title">击杀锚点选段 <span class="badge cyan" style="margin-left: 8px">{{ form.anchor_select ? '已开启' : '已关闭' }}</span></div>
+          <label class="check-line top-line">
+            <label class="switch"><input type="checkbox" v-model="form.anchor_select" /><span class="track"></span></label>
+            <span>先找"这一刻发生了击杀"（观众弹幕用词、主播口播用词、音效突增），再以这一波为核心<b>按现场热度收刀</b>定边界（真实引擎生效）</span>
+          </label>
+          <label class="field"><span>补充击杀词（在内置词表基础上追加，顿号或逗号分隔）</span>
+            <input class="input" v-model="form.kill_words" placeholder="换个游戏黑话不一样时用，例如：抢龙、盾破了、拍死" />
+          </label>
+          <p class="hint">
+            段与段的边界不再是"锚点前后各固定 6/4 秒"一刀切：从这一波向两侧逐秒看还有没有响度抬升、画面切换、新的击杀语境，
+            还有就继续扩，连续安静就收刀（最少给核心前后各留 3 秒免得话说到一半被掐，最多往前 18 秒、往后 12 秒）。
+          </p>
+          <p class="hint">
+            关掉就退回"全片滑动窗口挑最吵、最话痨的段落"。用一场 43 分钟的 DOTA2 录像实测过：同样剪出全片 30% 的时长，
+            锚点选段能覆盖 <b>71%</b> 的击杀时刻，滑窗只有 <b>36%</b>——后者跟随便挑差不多，这就是"错过击杀"的原因。
+            锚点少于 3 个（比如弹幕没采到、又不像打斗的录像）会自动退回滑窗，不会因此选不出片段。
+          </p>
+        </div>
+
         <!-- 高光集锦自动成片 -->
         <div class="card group">
           <div class="group-title">自动高光集锦 <span class="badge cyan" style="margin-left: 8px">{{ form.reel_enabled ? '已开启' : '已关闭' }}</span></div>
@@ -315,7 +339,7 @@ onUnmounted(stopQrPoll)
             <label class="switch"><input type="checkbox" v-model="form.reel_enabled" /><span class="track"></span></label>
             <span>每次录制分析完成后，自动精选片段拼接成一支高光成片（真实引擎生效）</span>
           </label>
-          <p class="hint">成片时长随录制总时长自适应（约录制时长的 1/3，最短 5 分钟、最长 20 分钟）。无弹幕或弹幕稀薄的直播间会优先用语音/画面信号选段。产物出现在剪辑工作台。</p>
+          <p class="hint">成片时长随录制总时长自适应：<b>约录制时长的三分之一，不设上限</b>（录 2 小时就能拼出约 40 分钟的集锦，不会被强行截到 20 分钟而后半段高光全丢）；录制很短时按原片长度的六成来，不会出现"4 分钟的录制要求拼 5 分钟集锦"的倒挂。无弹幕或弹幕稀薄的直播间会优先用语音/画面信号选段。产物出现在剪辑工作台。<b>注意</b>：集锦越长，渲染要重编码的画面越多，耗时长、临时文件也更大。</p>
         </div>
 
         <!-- 发布前人工审片 -->

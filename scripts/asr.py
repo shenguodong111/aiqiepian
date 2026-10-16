@@ -248,6 +248,9 @@ def main() -> int:
     ap.add_argument("--output", help="output .srt path (optional if --timeline-out set)")
     ap.add_argument("--timeline-out", dest="timeline_out",
                     help="optional path: write merged speech windows as 'start<TAB>end' lines (seconds)")
+    ap.add_argument("--words-out", dest="words_out",
+                    help="optional path: write every recognized word as 'start<TAB>end<TAB>word' lines "
+                         "(seconds). Highlight selection reads this to find what the streamer actually said.")
     ap.add_argument("--gap", type=float, default=2.0,
                     help="merge speech segments separated by less than this many seconds (default 2.0)")
     ap.add_argument("--model", default="small")
@@ -264,8 +267,8 @@ def main() -> int:
                     help="hard cap of characters per subtitle line (0 = derive from --width/--height)")
     args = ap.parse_args()
 
-    if not args.output and not args.timeline_out:
-        print("ERROR need --output and/or --timeline-out")
+    if not args.output and not args.timeline_out and not args.words_out:
+        print("ERROR need --output and/or --timeline-out and/or --words-out")
         return 1
 
     try:
@@ -372,6 +375,14 @@ def main() -> int:
             for s, e in merged:
                 f.write(f"{s:.2f}\t{e:.2f}\n")
         print(f"OK speech_windows={len(merged)}")
+
+    if args.words_out:
+        # 逐词时间戳原样落盘：选段端要拿它找"主播在哪一秒说了击杀/倒了"，
+        # 合并成字幕行会把这种定位信息摊平掉。
+        with open(args.words_out, "w", encoding="utf-8", newline="\n") as f:
+            for s, e, w in words:
+                f.write(f"{s:.2f}\t{e:.2f}\t{w}\n")
+        print(f"OK words={len(words)}")
 
     print(f"OK cues={len(cues)} words={len(words)} dropped_segments={dropped} "
           f"max_chars={max_chars} lang={getattr(info, 'language', args.language)}")

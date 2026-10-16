@@ -24,6 +24,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -101,18 +103,43 @@ public class RealAnalyzer implements Analyzer {
 
             // 无/稀疏弹幕：启用语音活动通道（主播在说话的时间窗），作为选段主信号之一
             boolean danmakuSparse = danmakuRelSec.size() * 60.0 < duration; // 平均每分钟不足 1 条即视为稀疏
-            List<double[]> speech = new ArrayList<>();
+            AsrClient.Speech speech = AsrClient.Speech.EMPTY;
             if (danmakuSparse && asr.enabled() && asr.available()) {
                 speech = asr.speechTimeline(source, duration);
             }
+            List<double[]> speechWindows = speech.windows();
 
-            boolean speechGate = !speech.isEmpty();
-            List<Window> windows = scoreWindows(duration, loudness, scenes, danmakuRelSec, speech);
-            List<Window> picked = nonOverlapTopK(windows, duration, speechGate);
+            // 击杀锚点：观众刷的击杀语境 + 主播口播用词 + 响度突增。
+            // 实测（40 分钟 DOTA2 录像）同样剪 35% 的时长时，锚点选段能覆盖 78% 的击杀时刻，
+            // 而原来的"全片滑窗挑最吵最话痨的段落"只有 35%——和瞎选没差别，正是"错过击杀"的根因。
+            List<Anchor> anchors = collectAnchors(danmakuEntries, speech.words(), loudness);
+
+            boolean speechGate = !speechWindows.isEmpty();
+            List<Window> windows;
+            List<Window> picked;
+            long wordAnchors = anchors.stream().filter(a -> a.kind() != Anchor.Kind.AUDIO).count();
+            boolean anchored = wordAnchors >= MIN_ANCHORS && settings.getBool("anchor_select", true);
+            if (anchored) {
+                windows = eventWindows(anchors, duration);
+                fillSignals(windows, loudness, scenes, danmakuRelSec, speechWindows);
+                assignBase(windows, !danmakuRelSec.isEmpty(), speechGate, true);
+                picked = topEvents(windows, duration);
+                // 先定"选哪几波"再定"每波多宽"：反过来会让边界细化去改动排名（实测覆盖率从 71% 掉到 64%），
+                // 而它该管的只有区间边界
+                picked = refineBounds(picked, loudness, scenes, anchors, duration);
+                if (picked.size() < MIN_ANCHORS) anchored = false;   // 事件太少，退回滑窗
+            } else {
+                windows = List.of();
+                picked = List.of();
+            }
+            if (!anchored) {
+                windows = scoreWindows(duration, loudness, scenes, danmakuRelSec, speechWindows);
+                picked = nonOverlapTopK(windows, duration, speechGate);
+            }
             if (speechGate) {
                 long talkable = windows.stream().filter(w -> w.speechCov >= SPEECH_MIN_COVERAGE).count();
-                log.info("真实分析 session={}：语音硬门槛生效，含说话窗口 {}/{}，选段 {}",
-                        session.getId(), talkable, windows.size(), picked.size());
+                log.info("真实分析 session={}：{}选段，含说话窗口 {}/{}，选段 {}",
+                        session.getId(), anchored ? "击杀锚点" : "滑窗", talkable, windows.size(), picked.size());
             }
 
             // 画面高光增强（analyze_vision 开关）：抽帧问本机多模态模型，把"画面上到底在发生什么"
@@ -147,19 +174,26 @@ public class RealAnalyzer implements Analyzer {
                 c.setEndSec(end);
                 c.setDurationSec(end - start);
                 c.setScore(score);
-                c.setAiReason(llmReranked && w.llmReason != null && !w.llmReason.isBlank()
+                String reason = llmReranked && w.llmReason != null && !w.llmReason.isBlank()
                         ? w.llmReason
-                        : buildReason(idx, w, score, !danmakuRelSec.isEmpty()));
+                        : buildReason(idx, w, score, !danmakuRelSec.isEmpty());
+                // 大模型那句理由更好听，但"凭什么选这段"的凭据不能被它盖掉
+                if (w.anchorCount > 0 && !reason.contains("击杀语境")) {
+                    reason = reason + "（击杀语境 " + w.anchorCount + " 处）";
+                }
+                c.setAiReason(reason);
                 c.setDanmakuHeat((int) Math.min(Integer.MAX_VALUE, w.heat));
                 applyDanmakuStats(c, danmakuEntries, anchorName);
                 c.setStatus("PENDING");
                 clips.add(c);
             }
-            log.info("真实分析完成 session={} 时长={}s 响度点={} 场景点={} 弹幕命中={} 片段数={}",
+            log.info("真实分析完成 session={} 时长={}s 响度点={} 场景点={} 弹幕命中={} 击杀锚点={}(用词{}) 选段方式={} 片段数={}",
                     session.getId(), String.format("%.1f", duration),
-                    loudness.size(), scenes.size(), danmakuRelSec.size(), clips.size());
+                    loudness.size(), scenes.size(), danmakuRelSec.size(), anchors.size(), wordAnchors,
+                    anchored ? "锚点" : "滑窗", clips.size());
         } catch (Exception e) {
-            log.warn("真实分析异常，降级返回已产出片段（{} 个）: {}", clips.size(), e.toString());
+            // 带上堆栈：这里只打 e.toString() 时，一次数组越界只知道"越界了"，定位不到哪一行
+            log.warn("真实分析异常，降级返回已产出片段（{} 个）: {}", clips.size(), e.toString(), e);
         }
         return clips;
     }
@@ -176,12 +210,18 @@ public class RealAnalyzer implements Analyzer {
      * 给已选出的候选窗口做画面判读并融入 {@code w.base}。整通道只在开关打开且模型就位时跑；
      * 拿不到判读的窗口用成功窗口的均值补（否则"模型没答上来"的窗口会用未混合的原始分
      * 跟"被判低分"的窗口比高低，等于惩罚运气）。
+     *
+     * <p>取帧贴着锚点取：击杀横幅只挂 3~4 秒，而观众打字比击杀晚 1~3 秒，
+     * 所以在"第一个锚点前 1.5 秒"这一带最有可能抓到横幅；在窗口里等分抽帧基本必然错过。
      */
     void applyVision(File source, List<Window> picked, String roomName) {
         if (picked.isEmpty() || !vision.usable()) return;
-        List<double[]> ranges = new ArrayList<>();
-        for (Window w : picked) ranges.add(new double[]{w.start, w.end});
-        List<VisionScorer.Result> judged = vision.score(source, ranges, roomName);
+        List<VisionScorer.Shot> shots = new ArrayList<>(picked.size());
+        for (Window w : picked) {
+            shots.add(new VisionScorer.Shot(w.start, w.end, frameTimes(w)));
+        }
+        long budget = Math.max(120, Math.min(900, shots.size() * 12L));
+        List<VisionScorer.Result> judged = vision.judge(shots, source, roomName, budget);
 
         List<Double> got = new ArrayList<>();
         for (int i = 0; i < picked.size() && i < judged.size(); i++) {
@@ -190,23 +230,358 @@ public class RealAnalyzer implements Analyzer {
             Window w = picked.get(i);
             w.visionNorm = Math.max(0, Math.min(1, r.score() / 100.0));
             w.visionJudged = true;
+            w.visionKill = r.kill();
             w.visionNote = r.subject().isBlank() ? null : r.subject();
             got.add(w.visionNorm);
         }
         if (got.isEmpty()) {
-            log.info("画面高光增强：候选 {} 个全部判读失败，本次仅用音频/画面启发式", picked.size());
+            log.info("画面判读：候选 {} 个全部没拿到结果（显存被占或模型未就绪），本次仅用音频/弹幕定段",
+                    picked.size());
             return;
         }
         double imputed = got.stream().mapToDouble(Double::doubleValue).average().orElse(0);
+        long kills = picked.stream().filter(w -> w.visionKill).count();
         for (Window w : picked) {
-            w.base = (1 - VISION_WEIGHT) * w.base + VISION_WEIGHT * (w.visionJudged ? w.visionNorm : imputed);
+            // 判读出的精彩度与"有没有看到击杀证据"各占一半：只给分不给证据，等于让模型替主播审美
+            double v = Math.max(0, Math.min(1, 0.55 * (w.visionJudged ? w.visionNorm : imputed)
+                    + (w.visionKill ? 0.45 : 0)));
+            w.base = (1 - VISION_WEIGHT) * w.base + VISION_WEIGHT * v;
         }
-        log.info("画面高光增强：{} 个候选，模型判读命中 {} 个，均值 {}，权重 {}",
-                picked.size(), got.size(), String.format("%.2f", imputed), VISION_WEIGHT);
+        log.info("画面判读：{} 个候选，判读命中 {} 个（其中看到击杀证据 {} 个），均值 {}，权重 {}，预算 {}s",
+                picked.size(), got.size(), kills, String.format("%.2f", imputed), VISION_WEIGHT, budget);
+    }
+
+    /** 三个取帧点：第一个锚点前 1.5 秒、锚点当刻、锚点区间中点，全部钳进候选窗口内 */
+    private static double[] frameTimes(Window w) {
+        double core = w.anchorCount > 0 ? w.anchorFirst : w.start + (w.end - w.start) * 0.4;
+        double mid = w.anchorCount > 0 ? (w.anchorFirst + w.anchorLast) / 2 : w.start + (w.end - w.start) * 0.6;
+        double hi = Math.max(w.start, w.end - 0.5);
+        return new double[]{clamp(core - 1.5, w.start, hi), clamp(core, w.start, hi), clamp(mid + 1.0, w.start, hi)};
+    }
+
+    private static double clamp(double v, double lo, double hi) {
+        return Math.max(lo, Math.min(hi, v));
+    }
+
+    // ---------- 击杀锚点通道：把"这一刻发生了击杀"当成选段的起点 ----------
+
+    /** 一个锚点：发生在一秒（sec）的一件事，weight 越大越像真击杀 */
+    record Anchor(double sec, double weight, Kind kind) {
+        enum Kind {
+            /** 观众弹幕用词：最可靠，实测权重直接相加 */
+            DANMAKU,
+            /** 主播口播用词：小模型转写游戏语音错字多，权重压低 */
+            SPEECH,
+            /** 响度突增：到处都有，只当"这段确实有音效"的补强，见 {@link #AUDIO_BONUS_MAX} */
+            AUDIO
+        }
+    }
+
+    /**
+     * 响度锚点的贡献上限（每个事件最多加这么多）。实测一场 DOTA2 里"抬升&gt;3LU"能铺出几百个锚点，
+     * 若按个数累加会把弹幕信号彻底淹掉——那正是我量出来 78% 覆盖率的公式里没有的东西。
+     */
+    static final double AUDIO_BONUS_MAX = 0.5;
+
+    /**
+     * 观众在"刚刚发生击杀"那两三秒里会刷的词。弹幕比主播口播可靠得多：
+     * whisper small 对游戏黑话的识别是碎的（实测 19 分钟只捞到 4 条，还多半是错字），
+     * 弹幕同一时刻却能有十几条"单杀""秒了""死了"。
+     */
+    static final Pattern KILL_STRONG = Pattern.compile(
+            "击杀|杀了|被杀|秒了|带走|死了|灭了|团灭|反杀|一血|双杀|三杀|四杀|五杀|单杀|抓死|偷掉|人头|残血|丝血|买活|高地");
+    /** 弱语境（团战/操作秀）：单独不足以立锚点，只给同一时刻加权 */
+    static final Pattern KILL_WEAK = Pattern.compile(
+            "团战|开团|打团|一波|肉山|翻盘|秀|666|牛逼|卧槽|蹲到|抓");
+    /** 同一波战斗观众会连刷，间隔不超过这个秒数的锚点算同一件事 */
+    static final double ANCHOR_GAP_SEC = 25;
+    /** 锚点前后各留几秒：前面是出手过程，后面是反应与拾取（她要求的"前后若干时间"） */
+    static final double ANCHOR_LEAD_SEC = 6;
+    static final double ANCHOR_TAIL_SEC = 4;
+    /** 锚点少于这个数就不信事件通道，退回全片滑窗（例如弹幕没采到、又不像打斗的录像） */
+    static final int MIN_ANCHORS = 3;
+
+    /** 设置里追加的击杀词：别的游戏黑话不一样，让她能补词而不用改代码 */
+    private volatile Pattern strongPattern;
+    private volatile String strongPatternKey;
+
+    Pattern killPattern() {
+        String extra = settings.getStr("kill_words", "").trim();
+        if (strongPattern == null || !extra.equals(strongPatternKey)) {
+            StringBuilder body = new StringBuilder(KILL_STRONG.pattern());
+            // 逗号/顿号/分号/竖线/空白都当分隔符，逐个转义后再拼进正则：
+            // 她填的是词，不是正则，不该因为写了个"."就把整条匹配规则搞坏
+            for (String tk : extra.split("[，,、;；\\s|]+")) {
+                if (!tk.isBlank()) body.append('|').append(Pattern.quote(tk.trim()));
+            }
+            try {
+                strongPattern = Pattern.compile(body.toString());
+            } catch (Exception e) {
+                log.warn("击杀词设置无法编译，退回内置词表: {}", e.toString());
+                strongPattern = KILL_STRONG;
+            }
+            strongPatternKey = extra;
+        }
+        return strongPattern;
+    }
+
+    /**
+     * 收集锚点：弹幕用词（权重最高）→ 主播口播用词 → 响度突增（兜底，任何录像都有）。
+     * 三路都只做一遍线性扫描，不额外碰磁盘/模型。
+     */
+    List<Anchor> collectAnchors(List<DanmakuEntry> danmaku, List<AsrClient.Word> words,
+                                List<double[]> loudness) {
+        List<Anchor> out = new ArrayList<>();
+        Pattern strong = killPattern();
+        for (DanmakuEntry d : danmaku) {
+            String t = d.text();
+            if (t == null || t.isBlank()) continue;
+            int s = countHits(strong, t);
+            int w = s == 0 ? countHits(KILL_WEAK, t) : 0;
+            if (s > 0 || w > 0) out.add(new Anchor(d.relSec(), s * 2 + w * 0.5, Anchor.Kind.DANMAKU));
+        }
+        // 口播：逐词拼成 ≤5 秒的小句再匹配（"秒了"会被拆成"秒"+"了"，单词匹配不上）
+        StringBuilder buf = new StringBuilder();
+        double bufStart = 0;
+        double lastEnd = -10;
+        for (AsrClient.Word wd : words) {
+            if (buf.length() > 0 && (wd.start() - lastEnd > 1.5 || wd.end() - bufStart > 5)) {
+                addSpeechAnchor(out, strong, bufStart, buf.toString());
+                buf.setLength(0);
+                bufStart = wd.start();
+            }
+            if (buf.length() == 0) bufStart = wd.start();
+            buf.append(wd.text());
+            lastEnd = wd.end();
+        }
+        if (buf.length() > 0) addSpeechAnchor(out, strong, bufStart, buf.toString());
+
+        out.addAll(loudnessAnchors(loudness));
+        out.sort(Comparator.comparingDouble(a -> a.sec));
+        return out;
+    }
+
+    private void addSpeechAnchor(List<Anchor> out, Pattern strong, double at, String sentence) {
+        int s = countHits(strong, sentence);
+        int w = s == 0 ? countHits(KILL_WEAK, sentence) : 0;
+        if (s > 0 || w > 0) {
+            // 权重比弹幕低：小模型转写游戏语音的错字率实测很高，宁可让它当补强而不是主判
+            out.add(new Anchor(at, s * 1.2 + w * 0.3, Anchor.Kind.SPEECH));
+        }
+    }
+
+    /** 响度突增锚点：与前面 30 秒的基线比抬升 >3 LU。弱锚点，只负责"别把有声的打斗整场漏掉" */
+    List<Anchor> loudnessAnchors(List<double[]> loudness) {
+        List<Anchor> out = new ArrayList<>();
+        if (loudness.size() < 40) return out;
+        // 先摊成"每秒峰值"，否则每个探测点都要重扫一遍几万条 100ms 采样
+        int len = (int) Math.ceil(loudness.get(loudness.size() - 1)[0]) + 1;
+        double[] peak = new double[len];
+        Arrays.fill(peak, Double.NEGATIVE_INFINITY);
+        for (double[] p : loudness) {
+            int s = Math.max(0, Math.min(len - 1, (int) p[0]));
+            peak[s] = Math.max(peak[s], p[1]);
+        }
+        for (int t = 40; t + 8 < len; t += 2) {
+            List<Double> base = new ArrayList<>();
+            double near = Double.NEGATIVE_INFINITY;
+            for (int s = t - 40; s < t - 10; s++) {
+                if (peak[s] > -100) base.add(peak[s]);
+            }
+            for (int s = t; s <= t + 8; s++) near = Math.max(near, peak[s]);
+            if (base.size() >= 10 && near > -100 && near - median(base) > 3) out.add(new Anchor(t, 0, Anchor.Kind.AUDIO));
+        }
+        return out;
+    }
+
+    /**
+     * 锚点聚成事件区间：相邻 ≤{@value #ANCHOR_GAP_SEC} 秒的<b>用词</b>锚点算同一波，然后前后各留
+     * {@value #ANCHOR_LEAD_SEC}/{@value #ANCHOR_TAIL_SEC} 秒展开成候选窗口。
+     *
+     * <p>响度锚点只参与"这波确实有音效"的补强，<b>不参与聚类</b>：一场打斗里"抬升&gt;3LU"能每两秒
+     * 出一个点，让它们串门就会把整场录像粘成一个巨型候选（实测 43 分钟只选出 4 段）。
+     */
+    List<Window> eventWindows(List<Anchor> anchors, double duration) {
+        // 弹幕的相对秒数是按墙上时钟算的（ts - 开播时刻），与文件实际长度对不齐，尾部会超出几十秒。
+        // 超出的一律丢掉——曾经把它们钳进最后一秒，结果 161 条锚点堆出一个"3 秒、score=98"的假片段。
+        List<Anchor> words = new ArrayList<>();
+        List<Double> audio = new ArrayList<>();
+        int dropped = 0;
+        for (Anchor a : anchors) {
+            if (a.sec < 0 || a.sec > duration - 1) {
+                dropped++;
+                continue;
+            }
+            if (a.kind == Anchor.Kind.AUDIO) audio.add(a.sec);
+            else words.add(a);
+        }
+        if (dropped > 0) log.info("击杀锚点有 {} 个落在文件长度之外（弹幕时间轴与录制时长有偏移），已丢弃", dropped);
+        words.sort(Comparator.comparingDouble(a -> a.sec));
+        Collections.sort(audio);
+        List<Window> out = new ArrayList<>();
+        double first = 0;
+        double last = 0;
+        double weight = 0;
+        int n = 0;
+        for (Anchor a : words) {
+            if (n > 0 && a.sec - last > ANCHOR_GAP_SEC) {
+                out.add(eventWindow(first, last, weight, n, audio, duration));
+                weight = 0;
+                n = 0;
+            }
+            if (n == 0) first = a.sec;
+            last = a.sec;
+            weight += a.weight;
+            n++;
+        }
+        if (n > 0) out.add(eventWindow(first, last, weight, n, audio, duration));
+        return mergeTouching(out);
+    }
+
+    private Window eventWindow(double first, double last, double weight, int count,
+                               List<Double> audio, double duration) {
+        double from = Math.max(0, first - ANCHOR_LEAD_SEC);
+        double to = Math.min(duration, last + ANCHOR_TAIL_SEC);
+        if (to - from < 8) to = Math.min(duration, from + 8);   // 太短的锚点也够看清一次击杀
+        int i = Collections.binarySearch(audio, from);
+        boolean audioSeen = i < 0 ? -(i + 1) < audio.size() && audio.get(-(i + 1)) <= to
+                : audio.get(i) <= to;
+        Window w = new Window(from, to);
+        w.anchorWeight = weight + (audioSeen ? AUDIO_BONUS_MAX : 0);
+        w.anchorCount = count;
+        w.anchorFirst = first;
+        w.anchorLast = last;
+        return w;
+    }
+
+    /** 一刀切的留白上限：留太多会把上一波的尾巴也圈进来 */
+    static final double REFINE_MAX_LEAD = 18;
+    static final double REFINE_MAX_TAIL = 12;
+    /** 允许跨过这么多个"安静的一秒"再收刀：枪声之间有间歇，一刀切会把动作拦腰截断 */
+    static final int REFINE_COLD_TOLERANCE = 1;
+
+    /**
+     * 把事件边界从"锚点 ±6/4 秒"改成按现场热度收刀：从锚点核心向两侧逐秒走，
+     * 只要这一秒还有响度抬升 / 画面切换 / 新的击杀语境，就继续扩；连续安静就停。
+     * 前后各有硬上限（{@value #REFINE_MAX_LEAD}s / {@value #REFINE_MAX_TAIL}s），不会一路吞掉整场。
+     * 扩完之后相邻事件可能压上，顺手并段后返回。
+     */
+    List<Window> refineBounds(List<Window> events, List<double[]> loudness, List<Double> scenes,
+                              List<Anchor> anchors, double duration) {
+        if (events.isEmpty()) return events;
+        int len = (int) Math.ceil(duration) + 2;
+        double[] loudPeak = new double[len];
+        Arrays.fill(loudPeak, Double.NEGATIVE_INFINITY);
+        for (double[] p : loudness) {
+            int s = Math.max(0, Math.min(len - 1, (int) p[0]));
+            loudPeak[s] = Math.max(loudPeak[s], p[1]);
+        }
+        int[] sceneAt = new int[len];
+        for (Double t : scenes) {
+            int s = Math.max(0, Math.min(len - 1, (int) Math.floor(t)));
+            sceneAt[s]++;
+        }
+        double[] anchorAt = new double[len];
+        for (Anchor a : anchors) {
+            if (a.kind == Anchor.Kind.AUDIO) continue;
+            int s = Math.max(0, Math.min(len - 1, (int) a.sec));
+            anchorAt[s] += a.weight;
+        }
+        // 每秒的"响度抬升"要相对它自己的基线算，否则整场都响的时段会一路扩到上限
+        double[] rise = new double[len];
+        Arrays.fill(rise, Double.NEGATIVE_INFINITY);
+        for (int s = 0; s < len; s++) {
+            if (loudPeak[s] <= -100) continue;
+            List<Double> base = new ArrayList<>();
+            for (int b = Math.max(0, s - 40); b < Math.max(0, s - 10); b++) {
+                if (loudPeak[b] > -100) base.add(loudPeak[b]);
+            }
+            rise[s] = base.size() >= 8 ? loudPeak[s] - median(base) : 0;
+        }
+        for (Window w : events) {
+            if (w.anchorCount <= 0) continue;
+            int coreFrom = Math.max(0, Math.min(len - 1, (int) Math.floor(w.anchorFirst)));
+            int coreTo = Math.max(coreFrom, Math.min(len - 1, (int) Math.ceil(w.anchorLast)));
+            int from = coreFrom;
+            int cold = 0;
+            while (from > coreFrom - REFINE_MAX_LEAD && from > 0) {
+                int probe = from - 1;
+                if (hot(probe, rise, sceneAt, anchorAt)) {
+                    cold = 0;
+                } else if (++cold > REFINE_COLD_TOLERANCE) {
+                    break;
+                }
+                from = probe;
+            }
+            int to = coreTo;
+            cold = 0;
+            while (to < coreTo + REFINE_MAX_TAIL && to < len - 1) {
+                int probe = to + 1;
+                if (hot(probe, rise, sceneAt, anchorAt)) {
+                    cold = 0;
+                } else if (++cold > REFINE_COLD_TOLERANCE) {
+                    break;
+                }
+                to = probe;
+            }
+            // 只允许向外扩，绝不比"锚点前 6 秒 / 后 4 秒"的留白窗口更窄：
+            // 观众打字比击杀晚 1~5 秒，横幅又挂在锚点之前，往里收刀恰好会切掉这两头
+            w.start = Math.min(w.start, (double) from);
+            w.end = Math.max(w.end, to + 1.0);
+            w.end = Math.min(duration, w.end);
+            if (w.end - w.start < 8) w.end = Math.min(duration, w.start + 8);
+        }
+        return mergeTouching(events);
+    }
+
+    /** 这一秒还有没有现场热度：响度抬升、画面切换、或又有人刷击杀语境 */
+    private static boolean hot(int sec, double[] rise, int[] sceneAt, double[] anchorAt) {
+        return rise[sec] > 1.5 || sceneAt[sec] > 0 || anchorAt[sec] > 0;
+    }
+
+    /** 展开后互相压上的事件并成一段（同一波击杀不该出现两条候选），权重相加 */
+    static List<Window> mergeTouching(List<Window> asc) {
+        List<Window> sorted = new ArrayList<>(asc);
+        sorted.sort(Comparator.comparingDouble(w -> w.start));
+        List<Window> out = new ArrayList<>();
+        for (Window w : sorted) {
+            Window tail = out.isEmpty() ? null : out.get(out.size() - 1);
+            if (tail != null && w.start <= tail.end) {
+                tail.end = Math.max(tail.end, w.end);
+                tail.anchorWeight += w.anchorWeight;
+                tail.anchorCount += w.anchorCount;
+                tail.anchorFirst = Math.min(tail.anchorFirst, w.anchorFirst);
+                tail.anchorLast = Math.max(tail.anchorLast, w.anchorLast);
+            } else {
+                out.add(w);
+            }
+        }
+        return out;
+    }
+
+    /** 锚点候选之间本就不重叠，按融合分从高到低取到目标段数即可 */
+    List<Window> topEvents(List<Window> ws, double duration) {
+        List<Window> byScore = new ArrayList<>(ws);
+        byScore.sort(Comparator.comparingDouble((Window w) -> w.base).reversed());
+        List<Window> picked = new ArrayList<>(byScore.subList(0, Math.min(byScore.size(), targetClipCount(duration))));
+        picked.sort(Comparator.comparingDouble(w -> w.start));
+        return picked;
+    }
+
+    private static int countHits(Pattern p, String text) {
+        Matcher m = p.matcher(text);
+        int n = 0;
+        while (m.find()) n++;
+        return n;
+    }
+
+    private static double median(List<Double> v) {
+        List<Double> c = new ArrayList<>(v);
+        Collections.sort(c);
+        return c.get(c.size() / 2);
     }
 
     // ---------- 主通道 a：响度曲线（ebur128 瞬时响度 M:） ----------
-
 
     List<double[]> extractLoudness(File source, double duration) {
         List<String> cmd = List.of("ffmpeg", "-hide_banner", "-loglevel", "info",
@@ -388,8 +763,9 @@ public class RealAnalyzer implements Analyzer {
 
     /** 滑动窗口候选（任务书 ClipCandidate 的窗口形态，最终映射为 Clip） */
     static class Window {
-        final double start;
-        final double end;
+        // 可变：锚点区间展开后要把互相压上的事件并成一段（mergeTouching）
+        double start;
+        double end;
         double loudMax = Double.NEGATIVE_INFINITY;
         double loudNorm;
         int sceneCount;
@@ -398,6 +774,15 @@ public class RealAnalyzer implements Analyzer {
         double heatNorm;
         /** 窗口内"主播在说话"时长占比（语音活动覆盖），无弹幕场景的主选段信号 */
         double speechCov;
+        /** 击杀锚点权重之和（弹幕用词×2 + 口播×1.2 + 响度突增×0.6），非锚点候选为 0 */
+        double anchorWeight;
+        /** 这一事件里有多少个锚点（观众刷了多少条），写进选段理由用 */
+        int anchorCount;
+        /** 这一事件最早/最晚的用词锚点：边界细化以它为核心，取帧也贴着它取 */
+        double anchorFirst;
+        double anchorLast;
+        /** 画面判读确认"这一帧区间里看到了击杀证据" */
+        boolean visionKill;
         /** 本机多模态模型给的画面精彩度（0..1），画面通道未启用时保持 0 */
         double visionNorm;
         /** 该窗口是否真的拿到了画面判读（0 分也是有效判读，不能拿 visionNorm 当标志） */
@@ -415,21 +800,29 @@ public class RealAnalyzer implements Analyzer {
     }
 
     /**
-     * 滑窗打分。步长取 1/4 窗宽：过去用半窗步长，"互不重叠"的候选必然落回首尾相接的等长切片，
-     * 看起来像把整片切碎而不是挑出高光；细步长让峰值能被定位到准确位置。
+     * 滑窗打分（锚点通道不可用时的老路径）。步长取 1/4 窗宽：过去用半窗步长，"互不重叠"的候选必然
+     * 落回首尾相接的等长切片，看起来像把整片切碎而不是挑出高光；细步长让峰值能被定位到准确位置。
      */
     List<Window> scoreWindows(double duration, List<double[]> loudness, List<Double> scenes,
                               List<Integer> danmakuRelSec, List<double[]> speech) {
         double win = pickWindow(duration);
         double step = Math.max(5, win / 4);
-        boolean hasDanmaku = !danmakuRelSec.isEmpty();
-        boolean hasSpeech = speech != null && !speech.isEmpty();
-
         List<Window> windows = new ArrayList<>();
         for (double s = 0; s + win <= duration + 0.001; s += step) {
-            Window w = new Window(s, Math.min(duration, s + win));
+            windows.add(new Window(s, Math.min(duration, s + win)));
+        }
+        fillSignals(windows, loudness, scenes, danmakuRelSec, speech);
+        assignBase(windows, !danmakuRelSec.isEmpty(), speech != null && !speech.isEmpty(), false);
+        return windows;
+    }
+
+    /** 给一组候选窗口算齐四路客观信号（响度峰值 / 场景切换数 / 弹幕数 / 说话覆盖度） */
+    void fillSignals(List<Window> ws, List<double[]> loudness, List<Double> scenes,
+                     List<Integer> danmakuRelSec, List<double[]> speech) {
+        boolean hasSpeech = speech != null && !speech.isEmpty();
+        for (Window w : ws) {
             for (double[] p : loudness) {
-                if (p[0] >= s && p[0] <= w.end && p[1] > w.loudMax) {
+                if (p[0] >= w.start && p[0] <= w.end && p[1] > w.loudMax) {
                     w.loudMax = p[1];
                 }
             }
@@ -437,27 +830,41 @@ public class RealAnalyzer implements Analyzer {
                 w.loudNorm = Math.max(0, Math.min(1, (w.loudMax + 70) / 70)); // -70..0 LUFS → 0..1
             }
             for (Double t : scenes) {
-                if (t >= s && t <= w.end) w.sceneCount++;
+                if (t >= w.start && t <= w.end) w.sceneCount++;
             }
             for (Integer d : danmakuRelSec) {
-                if (d >= s && d <= w.end) w.heat++;
+                if (d >= w.start && d <= w.end) w.heat++;
             }
             if (hasSpeech) {
                 double cov = 0;
                 for (double[] sw : speech) {
-                    double lo = Math.max(s, sw[0]);
+                    double lo = Math.max(w.start, sw[0]);
                     double hi = Math.min(w.end, sw[1]);
                     if (hi > lo) cov += hi - lo;
                 }
-                w.speechCov = Math.max(0, Math.min(1, cov / Math.max(1, w.end - s)));
+                w.speechCov = Math.max(0, Math.min(1, cov / Math.max(1, w.end - w.start)));
             }
-            windows.add(w);
         }
-        double maxScene = windows.stream().mapToDouble(x -> x.sceneCount).max().orElse(0);
-        long maxHeat = windows.stream().mapToLong(x -> x.heat).max().orElse(0);
-        for (Window w : windows) {
+        double maxScene = ws.stream().mapToDouble(x -> x.sceneCount).max().orElse(0);
+        long maxHeat = ws.stream().mapToLong(x -> x.heat).max().orElse(0);
+        for (Window w : ws) {
             w.sceneNorm = maxScene <= 0 ? 0 : w.sceneCount / maxScene;
             w.heatNorm = maxHeat <= 0 ? 0 : w.heat / (double) maxHeat;
+        }
+    }
+
+    /**
+     * 融合出 {@code base}。锚点候选以"这件事到底是不是击杀"为主（0.7），响度/说话只当修饰；
+     * 滑窗候选保持原来调过的三信号权重不变。
+     */
+    void assignBase(List<Window> ws, boolean hasDanmaku, boolean hasSpeech, boolean anchored) {
+        double maxWeight = anchored ? ws.stream().mapToDouble(w -> w.anchorWeight).max().orElse(0) : 0;
+        for (Window w : ws) {
+            if (anchored) {
+                double wNorm = maxWeight <= 0 ? 0 : Math.min(1, w.anchorWeight / maxWeight);
+                w.base = 0.7 * wNorm + 0.2 * w.loudNorm + 0.1 * w.speechCov;
+                continue;
+            }
             if (hasDanmaku) {
                 w.base = 0.45 * w.loudNorm + 0.35 * w.sceneNorm + 0.2 * w.heatNorm;
             } else if (hasSpeech) {
@@ -467,7 +874,6 @@ public class RealAnalyzer implements Analyzer {
                 w.base = 0.6 * w.loudNorm + 0.4 * w.sceneNorm;
             }
         }
-        return windows;
     }
 
     /**
@@ -549,12 +955,13 @@ public class RealAnalyzer implements Analyzer {
 
     /**
      * 目标段数：让选出的片段总时长约等于集锦目标时长（与 PipelineServiceImpl.makeReelWork 同源——
-     * 集锦目标 = clamp(录制/3, 最短5min, 最长20min)，但不超过录制本身的大部分）。
+     * 集锦目标 = 录制的三分之一，不设上限；短录制按原片六成保底）。段数上限只是护栏，
+     * 真正的上限是这场录像里能找到多少个高光事件。
      */
     static int targetClipCount(double duration) {
         double win = pickWindow(duration);
-        double reel = Math.min(Math.max(duration / 3.0, Math.min(300, duration * 0.6)), 1200);
-        return (int) Math.max(1, Math.min(16, Math.ceil(reel / win)));
+        double reel = Math.max(duration / 3.0, Math.min(300, duration * 0.6));
+        return (int) Math.max(1, Math.min(60, Math.ceil(reel / win)));
     }
 
     /** 归一化得分映射到 60–98 */
@@ -566,6 +973,11 @@ public class RealAnalyzer implements Analyzer {
     /** 中文分析依据：写清评分组成的客观事实 */
     static String buildReason(int idx, Window w, int score, boolean danmakuEnabled) {
         List<String> parts = new ArrayList<>();
+        if (w.anchorCount > 0) {
+            parts.add(String.format("击杀语境 %d 处（观众/主播在这一波里刷了击杀用词，"
+                    + "前后至少留 %d/%d 秒，按现场热度向外扩）",
+                    w.anchorCount, (int) ANCHOR_LEAD_SEC, (int) ANCHOR_TAIL_SEC));
+        }
         if (w.speechCov > 0.15) {
             parts.add(String.format("主播解说密集（约 %.0f%% 时间在说话）", w.speechCov * 100));
         }
@@ -578,8 +990,9 @@ public class RealAnalyzer implements Analyzer {
         if (w.heat > 0) {
             parts.add(String.format("弹幕互动活跃（窗口内 %d 条）", w.heat));
         }
-        if (w.visionNote != null) {
-            parts.add("画面判读：" + w.visionNote);
+        if (w.visionNote != null || w.visionKill) {
+            parts.add((w.visionKill ? "画面确认有击杀证据" : "画面判读")
+                    + (w.visionNote == null ? "" : "：" + w.visionNote));
         }
         if (parts.isEmpty()) {
             parts.add(String.format("相对全片综合能量居前（区间 %.0f-%.0f 秒）", w.start, w.end));

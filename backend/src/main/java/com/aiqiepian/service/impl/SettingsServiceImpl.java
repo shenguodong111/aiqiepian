@@ -81,6 +81,11 @@ public class SettingsServiceImpl implements SettingsService, ApplicationRunner {
         m.put("reel_enabled", true);
         // ---- 轮播/重复内容去重（engine.mode=real 生效）：片段内容指纹比对，循环重播的同一段只剪一次 ----
         m.put("clip_dedup_enabled", true);
+        // ---- 击杀锚点选段（engine.mode=real 生效）：先找"这一刻发生了击杀"（弹幕用词/口播用词/响度突增），
+        //      再在锚点前后各留几秒开剪；关掉则退回"全片滑窗挑最吵最话痨的段落"（实测会漏掉大部分击杀）----
+        m.put("anchor_select", true);
+        // 内置击杀词表之外补充的词（逗号或竖线分隔），换个游戏黑话不一样时用
+        m.put("kill_words", "");
         m.put("sensitive_words", "");
         m.put("manual_on_uncertain", true);
         m.put("auto_publish", true);
@@ -94,7 +99,7 @@ public class SettingsServiceImpl implements SettingsService, ApplicationRunner {
         m.put("ai_local_model", "qwen2.5:3b");
         // ---- 画面高光增强（本机多模态模型抽帧判读，engine.mode=real 生效）----
         // 默认关：一个候选窗口要问模型 8–15 秒，开与不开选段结果差别要拿真实录制量过一次才敢默认打开
-        m.put("analyze_vision", false);
+        m.put("analyze_vision", true);
         m.put("ai_vision_model", "qwen3-vl:4b");
         // ---- 本地语音 ASR 字幕（faster-whisper，engine.mode=real 生效）----
         m.put("asr_enabled", true);

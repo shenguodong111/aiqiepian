@@ -196,28 +196,40 @@ public class AsrClient {
         return root.resolve("scripts").resolve("asr.py").toString();
     }
 
+    /** 语音时间轴：{@code windows} 是"有人在说话"的区间，{@code words} 是逐词时间戳。 */
+    public record Speech(List<double[]> windows, List<Word> words) {
+        public static final Speech EMPTY = new Speech(List.of(), List.of());
+    }
+
+    /** 一个被识别出的词及其起止秒（asr.py 的 word_timestamps 直接落盘） */
+    public record Word(double start, double end, String text) {
+    }
+
     /**
      * 整段录音的"主播在说话"时间轴：对 source 全量跑 faster-whisper（VAD 过滤静音），
-     * 由 asr.py 输出合并后的语音窗口文件（每行 "start\tend" 秒），解析为窗口列表。
-     * 供无弹幕场景的高光选段使用。任何前置条件不满足/失败 → 返回空列表（调用方降级）。
+     * 由 asr.py 输出合并后的语音窗口文件（每行 "start\tend" 秒），解析为窗口列表；
+     * 同一趟转写顺手要逐词时间戳（每行 "start\tend\t词"），选段端用它定位"他到底在哪一秒说了击杀"。
+     * 供无弹幕场景的高光选段使用。任何前置条件不满足/失败 → 返回空（调用方降级）。
      * 注意：CPU 上长音频耗时随长度线性增长，超时按时长放大（见下）。
-     *
-     * @return 语音窗口列表（相对音频 0 起点，秒），失败为空
      */
-    public List<double[]> speechTimeline(File source, double durationSec) {
+    public Speech speechTimeline(File source, double durationSec) {
         List<double[]> windows = new ArrayList<>();
-        if (!available() || source == null || durationSec < 3) return windows;
+        List<Word> words = new ArrayList<>();
+        if (!available() || source == null || durationSec < 3) return Speech.EMPTY;
         Path tl = null;
+        Path wf = null;
         try {
             Path dir = Path.of(settings.getStr("media_dir", "./media"), "subtitles");
             Files.createDirectories(dir);
             tl = Files.createTempFile(dir, "speech_", ".tsv");
+            wf = Files.createTempFile(dir, "words_", ".tsv");
             String py = workingPython();
             String script = settings.getStr("asr_script", defaultScript());
             List<String> cmd = new ArrayList<>(List.of(
                     py, script,
                     "--input", source.getAbsolutePath(),
                     "--timeline-out", tl.toString(),
+                    "--words-out", wf.toString(),
                     "--gap", "2.0",
                     "--model", settings.getStr("asr_model", "small"),
                     "--language", settings.getStr("asr_language", "zh"),
@@ -245,14 +257,14 @@ public class AsrClient {
                 if (!p.waitFor(timeout, TimeUnit.SECONDS)) {
                     p.destroyForcibly();
                     log.warn("语音时间轴提取超时(>{}s, dur={}s)，跳过语音通道", timeout, (long) durationSec);
-                    return windows;
+                    return new Speech(windows, words);
                 }
             } finally {
                 FfmpegSupport.finish(p);
             }
             if (p.exitValue() != 0 || !Files.isRegularFile(tl) || Files.size(tl) == 0) {
                 log.info("语音时间轴为空或失败(exit={})，无弹幕时降级为响度+场景", p.exitValue());
-                return windows;
+                return new Speech(windows, words);
             }
             for (String line : Files.readAllLines(tl, java.nio.charset.StandardCharsets.UTF_8)) {
                 String[] parts = line.trim().split("\\s+");
@@ -265,18 +277,35 @@ public class AsrClient {
                     }
                 }
             }
-            log.info("语音时间轴完成：{} 个说话窗口（dur={}s）", windows.size(), (long) durationSec);
+            if (Files.isRegularFile(wf)) {
+                for (String line : Files.readAllLines(wf, java.nio.charset.StandardCharsets.UTF_8)) {
+                    String[] parts = line.split("\t");
+                    if (parts.length < 3 || parts[2].isBlank()) continue;
+                    try {
+                        words.add(new Word(Double.parseDouble(parts[0]), Double.parseDouble(parts[1]),
+                                parts[2].trim()));
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            }
+            log.info("语音时间轴完成：{} 个说话窗口、{} 个带时间戳的词（dur={}s）",
+                    windows.size(), words.size(), (long) durationSec);
         } catch (Exception e) {
             log.warn("语音时间轴异常，降级: {}", e.toString());
         } finally {
-            if (tl != null) {
-                try {
-                    Files.deleteIfExists(tl);
-                } catch (Exception ignored) {
-                }
-            }
+            deleteQuietly(tl);
+            deleteQuietly(wf);
         }
-        return windows;
+        return new Speech(windows, words);
+    }
+
+    private static void deleteQuietly(Path p) {
+        if (p == null) return;
+        try {
+            Files.deleteIfExists(p);
+        } catch (Exception ignored) {
+            // 临时文件删不掉没有副作用
+        }
     }
 
     private static boolean nonEmpty(Path p) {
