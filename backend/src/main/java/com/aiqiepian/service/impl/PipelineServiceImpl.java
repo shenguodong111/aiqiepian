@@ -38,6 +38,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 管线核心状态迁移，逐步对照 mock-server server.mjs：
@@ -55,6 +56,9 @@ public class PipelineServiceImpl implements PipelineService {
 
     /** 低于这个真实秒数的录制不做片段分析：比最小选段窗口（25s）还短，注定空跑 */
     private static final int MIN_ANALYZABLE_SEC = 30;
+
+    /** 正在分析的会话 id：重复排队的 ANALYZE job 靠它挡在门外（见 {@link #applyAnalysis}） */
+    private final Set<Long> analyzing = ConcurrentHashMap.newKeySet();
 
     private final LiveRoomMapper liveRoomMapper;
     private final RecordingSessionMapper sessionMapper;
@@ -161,6 +165,30 @@ public class PipelineServiceImpl implements PipelineService {
 
     @Override
     public List<Clip> applyAnalysis(RecordingSession s) {
+        long sid = s.getId() == null ? -1L : s.getId();
+        if (sid >= 0 && !analyzing.add(sid)) {
+            // 同一场录像已经有一个分析在跑。并行的第二遍会把十几分钟的 ffmpeg/Whisper 白跑一次，
+            // 各自产出一条几乎一模一样的高光集锦（实测 session=129 三条，41 段里 40 段相同），
+            // 还会在对方刚写完候选片段时把那一轮清理掉（日志里的"清理上一轮候选片段 40 个/17 个"）。
+            PipelineJob job = activeJob("ANALYZE", "session", sid);
+            if (job != null) {
+                job.setStatus("SKIPPED");
+                job.setProgress(100);
+                job.setFinishedAt(LocalDateTime.now());
+                job.setLog(nvl(job.getLog()) + "；同一场录像已有分析在跑，这条重复排队的任务已跳过");
+                jobMapper.updateById(job);
+            }
+            log.info("会话 {} 已有分析在跑，跳过重复排队的 ANALYZE job", sid);
+            return new ArrayList<>();
+        }
+        try {
+            return doApplyAnalysis(s);
+        } finally {
+            analyzing.remove(sid);
+        }
+    }
+
+    private List<Clip> doApplyAnalysis(RecordingSession s) {
         // 分析真的跑起来了才标 RUNNING，跑完才标 DONE：中途进程被重启时这一行还停在 RUNNING，
         // 启动恢复（PipelineRecovery）就能认出"被掐断的分析"并补排一次。
         s.setAnalyzeStatus("RUNNING");
@@ -458,6 +486,20 @@ public class PipelineServiceImpl implements PipelineService {
         int recorded = s.getRecordedSec() != null && s.getRecordedSec() > 0
                 ? s.getRecordedSec()
                 : clips.stream().mapToInt(c -> c.getEndSec() == null ? 0 : c.getEndSec()).max().orElse(0);
+        // 同一场录像只出一条集锦：重复分析（进程重启补排、手动「重新分析」）不再另插一条几乎一样的作品。
+        // 未发布的直接把选段与标题刷成这一轮的结果、重新渲染（产物仍覆盖同一个 work_{id}.mp4）；
+        // 已经发出去的绝不回头改，否则本地记录与 B 站稿件对不上，那就干脆不再出第二条。
+        List<Work> prior = workMapper.selectList(Wrappers.<Work>lambdaQuery()
+                .isNotNull(Work::getReelSegments)
+                .eq(Work::getSourcePath, source.getAbsolutePath())
+                .orderByAsc(Work::getId));
+        for (Work x : prior) {
+            if ("PUBLISHED".equals(x.getStatus()) || "PUBLISHING".equals(x.getStatus())) {
+                log.info("本场录像的高光集锦已发布（work={}），重复分析不再另出一条", x.getId());
+                return;
+            }
+        }
+        Work reuse = prior.isEmpty() ? null : prior.get(0);
         // 集锦目标 = 录制时长的三分之一，**不设上限**：两小时的录像就该能拼出四十分钟的集锦，
         // 原来钳在 20 分钟等于"录多久都只给看 20 分钟"，长录制里后面的高光直接被丢掉。
         // 短录制另有一个下限（原片的六成），避免出现"4 分钟的录制要求拼 5 分钟集锦"的倒挂。
@@ -522,14 +564,20 @@ public class PipelineServiceImpl implements PipelineService {
         LocalDateTime now = LocalDateTime.now();
         w.setCreatedAt(now);
         w.setUpdatedAt(now);
-        workMapper.insert(w);
+        if (reuse != null) {
+            w.setId(reuse.getId());
+            w.setCreatedAt(reuse.getCreatedAt());
+            workMapper.updateById(w);
+        } else {
+            workMapper.insert(w);
+        }
         w.setCoverPath(settings.getStr("media_dir", "./media") + "/covers/work_" + w.getId() + "_cover.jpg");
         workMapper.updateById(w);
 
         addJob("RENDER", "work", w.getId());
         // 标题/简介的大模型精修放在渲染前做（见 renderDone）：封面合成在渲染里，标题必须先定稿
-        log.info("高光集锦作品已创建 work={} 段={} 预计={}s（目标 {}s，录制 {}s）",
-                w.getId(), chosen.size(), acc, target, recorded);
+        log.info("高光集锦作品已{} work={} 段={} 预计={}s（目标 {}s，录制 {}s）",
+                reuse == null ? "创建" : "刷新", w.getId(), chosen.size(), acc, target, recorded);
     }
 
     /** 房间名做标题保底：剥掉营销尾巴，别把"XX官方直播间"整串塞进标题 */
@@ -764,8 +812,13 @@ public class PipelineServiceImpl implements PipelineService {
         return room == null || !Boolean.FALSE.equals(room.getAutoPublish());
     }
 
+    /**
+     * 入队一个环节。synchronized 不是多余的：下面是"先查有没有活跃 job、没有才插"的两步操作，
+     * 并发调用会双双查到"没有"，于是同一场录像留下多条活跃 job（session=129 留下过 3 条 ANALYZE，
+     * 三个重活线程同时跑同一场分析）。单机单进程，方法级串行即可根除。
+     */
     @Override
-    public PipelineJob addJob(String jobType, String entityType, long entityId) {
+    public synchronized PipelineJob addJob(String jobType, String entityType, long entityId) {
         PipelineJob existing = activeJob(jobType, entityType, entityId);
         if (existing != null) return existing; // 去重：同一实体同环节仅保留一个活跃 job（stop 端点与编排器下播检测可能双触发）
         PipelineJob job = new PipelineJob();
