@@ -91,6 +91,26 @@ public class WorkController {
         return ApiResponse.ok(workService.rebuildCover(id));
     }
 
+    /**
+     * 读取选段状态（剪辑工作台手动截取）：源录像会话 id（播放器用它）、录像总时长、
+     * 当前生效区间、默认区间（「保留全部」对应什么）、能不能改与锁定原因。
+     */
+    @GetMapping("/{id}/segments")
+    public ApiResponse<Map<String, Object>> segments(@PathVariable long id) {
+        return ApiResponse.ok(workService.segments(id));
+    }
+
+    /**
+     * 写入选段 body {@code {mode:"only"|"exclude"|"all", segments:[[s,e],…], render?:bool}}。
+     * only=只保留这些片段；exclude=把这些段落剪掉、其余保留（删中间一段）；all=清空回整条。
+     * render=true 时保存后立即重剪。点了通过之后写不进去（403 语义由 BizException 承载）。
+     */
+    @PutMapping("/{id}/segments")
+    public ApiResponse<Map<String, Object>> applySegments(@PathVariable long id,
+                                                         @RequestBody Map<String, Object> body) {
+        return ApiResponse.ok(workService.applySegments(id, body));
+    }
+
     /** 删除作品（连带文件/审核/发布记录）；已发布需 force=true；delete_files=false 仅删记录不删盘 */
     @DeleteMapping("/{id}")
     public ApiResponse<Map<String, Object>> delete(@PathVariable long id,

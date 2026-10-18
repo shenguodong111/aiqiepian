@@ -41,6 +41,18 @@ public interface WorkService {
     Work rebuildCover(long id);
 
     /**
+     * 读取作品的选段状态（剪辑工作台手动截取）：源录像文件、总时长、当前生效区间、
+     * 「保留全部」对应的默认区间、以及能不能改（通过之后锁死）。
+     */
+    Map<String, Object> segments(long id);
+
+    /**
+     * 写入选段。body: {@code mode=only|exclude|all}、{@code segments=[[s,e],…]}（only/exclude 用）、
+     * {@code render=true} 时保存后立即重剪。区间一律是**原始录像的绝对秒**。
+     */
+    Map<String, Object> applySegments(long id, Map<String, Object> body);
+
+    /**
      * 删除作品：连带成片/封面/字幕文件与审核、发布记录。
      * 已发布(PUBLISHED)默认拒绝（远端稿件仍在 B 站，删的只是本地记录），force=true 才删。
      * 返回 {removed_works, freed_bytes}。

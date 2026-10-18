@@ -8,6 +8,7 @@ import EmptyState from '../components/EmptyState.vue'
 import Pagination from '../components/Pagination.vue'
 import Modal from '../components/Modal.vue'
 import MediaPlayer from '../components/MediaPlayer.vue'
+import SegmentEditor from '../components/SegmentEditor.vue'
 import { WORK_STATUS, SUBTITLE_STYLES, ASPECTS, fmtDuration, fmtTime } from '../utils/format'
 import { useCoverImage } from '../utils/cover'
 
@@ -108,6 +109,9 @@ async function saveEdit(alsoRender = false) {
     load(true)
   } catch { /* http 已 toast */ } finally { saving.value = false }
 }
+
+// 选段保存后：卡片上的时长与"待重剪"状态要跟上（选了重剪的话渲染进度也会起来）
+function onSegmentsSaved() { load(true) }
 
 // 单作品封面底图：只影响这一支稿件，房间素材仍是批量默认
 async function onCoverPick(e) {
@@ -273,6 +277,10 @@ onUnmounted(() => clearInterval(timer))
       </div>
       <label class="field"><span>简介</span><textarea class="input" v-model="editing.form.description" placeholder="支持 {房间} {日期} 等变量文案"></textarea></label>
       <label class="field"><span>标签（逗号分隔，≤10 个）</span><input class="input" v-model="editing.form.tags" placeholder="直播切片,AI剪辑" /></label>
+      <div class="field-block">
+        <span class="field-title">剪辑片段（手动截取，像剪映那样圈出要保留的画面）</span>
+        <SegmentEditor :work-id="editing.work.id" @saved="onSegmentsSaved" />
+      </div>
       <div class="field-block">
         <span class="field-title">封面</span>
         <div class="cover-upload">

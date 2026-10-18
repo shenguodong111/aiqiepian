@@ -1,5 +1,6 @@
 package com.aiqiepian.engine.real;
 
+import com.aiqiepian.common.SegmentSpec;
 import com.aiqiepian.entity.Clip;
 import com.aiqiepian.entity.CoverAsset;
 import com.aiqiepian.entity.LiveRoom;
@@ -59,14 +60,14 @@ public class RealRenderer implements Renderer {
             log.warn("创建 works 目录失败: {}", e.toString());
         }
 
-        // 高光集锦：作品自带多区间裁切清单则走 concat 拼接渲染，不落到单切片分支
-        if (work.getReelSegments() != null && !work.getReelSegments().isBlank()) {
+        // 高光集锦：多区间裁切清单走 concat 拼接渲染，不落到单切片分支
+        List<int[]> reelSegs = parseSegments(work.getReelSegments());
+        if (reelSegs.size() >= 2) {
             File reelSource = existing(work.getSourcePath());
             boolean reelOk = reelSource != null && renderReel(reelSource, work.getReelSegments(), out);
             if (reelOk) {
                 // 封面取第一段高亮的中间点：从未烧字的原始录制取帧，文字统一交给 CoverComposer 叠
-                List<int[]> segs = parseSegments(work.getReelSegments());
-                int[] first = segs.isEmpty() ? new int[]{0, 6} : segs.get(0);
+                int[] first = reelSegs.get(0);
                 makeCover(out.toFile(), reelSource, work, dir, first[0], first[1] - first[0],
                         FfmpegSupport.probeDuration(reelSource));
             } else {
@@ -74,8 +75,18 @@ public class RealRenderer implements Renderer {
             }
             return new RenderResult(out.toString());
         }
+        // 只截一段（手动截取最常见的形态）不走进 concat：落到下面的单区间分支，
+        // 那条是无损流拷贝 + 照常烧字幕，几秒出片而不是十几分钟重编码。
+        int[] single = reelSegs.size() == 1 ? reelSegs.get(0) : null;
 
-        File source = resolveSource(work);
+        File source = single == null ? null : existing(work.getSourcePath());
+        if (source == null) {
+            if (single != null) {
+                log.warn("手动选段的源文件不可用，work={} 退回原片段区间", work.getId());
+                single = null;
+            }
+            source = resolveSource(work);
+        }
         if (source == null) {
             // 源文件缺失（分析引擎仍是 mock 时可能发生）：降级为 mock 风格路径，保证流程走通
             log.warn("真实成片找不到可用源文件，work={} clip={}，降级为占位输出",
@@ -88,7 +99,7 @@ public class RealRenderer implements Renderer {
 
         // 整场录像作品（房间模板「全程切片」）：没有片段区间、不烧字幕，源文件整条就是成片。
         // 这里用流拷贝重封装而不是重编码：几十分钟的录像再压一遍只让审片多等十几分钟，画面还更糊。
-        if (clip == null && work.getSourcePath() != null && !work.getSourcePath().isBlank()) {
+        if (clip == null && single == null && work.getSourcePath() != null && !work.getSourcePath().isBlank()) {
             boolean wholeOk = len > 0 && renderPureCopy(source, out, 0, len);
             if (!wholeOk) wholeOk = copyWhole(source, out);
             if (!wholeOk) {
@@ -99,11 +110,18 @@ public class RealRenderer implements Renderer {
             return new RenderResult(out.toString());
         }
 
-        double start = clip == null || clip.getStartSec() == null ? 0 : Math.max(0, clip.getStartSec());
-        double dur = 15;
-        if (clip != null && clip.getEndSec() != null && clip.getStartSec() != null
-                && clip.getEndSec() > clip.getStartSec()) {
-            dur = clip.getEndSec() - clip.getStartSec();
+        double start;
+        double dur;
+        if (single != null) {
+            start = Math.max(0, single[0]);
+            dur = Math.max(1, single[1] - single[0]);
+        } else {
+            start = clip == null || clip.getStartSec() == null ? 0 : Math.max(0, clip.getStartSec());
+            dur = 15;
+            if (clip != null && clip.getEndSec() != null && clip.getStartSec() != null
+                    && clip.getEndSec() > clip.getStartSec()) {
+                dur = clip.getEndSec() - clip.getStartSec();
+            }
         }
         // 按真实文件长度钳制，避免 -ss 越界导致空输出
         if (len > 0) {
@@ -531,17 +549,6 @@ public class RealRenderer implements Renderer {
 
     /** 解析 "start,end;start,end" 为区间列表，忽略非法项 */
     private static List<int[]> parseSegments(String spec) {
-        List<int[]> segs = new ArrayList<>();
-        for (String part : spec.split(";")) {
-            String[] xy = part.split(",");
-            if (xy.length != 2) continue;
-            try {
-                int s = Integer.parseInt(xy[0].trim());
-                int e = Integer.parseInt(xy[1].trim());
-                if (e > s) segs.add(new int[]{s, e});
-            } catch (NumberFormatException ignored) {
-            }
-        }
-        return segs;
+        return SegmentSpec.parse(spec);
     }
 }
