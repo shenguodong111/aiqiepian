@@ -197,6 +197,21 @@ def assemble(parts):
     return cur.strip(), bounds
 
 
+_ECHO_PUNCT = re.compile(r"[，。、！？；：,.!?;:\s“”\"'‘’~—\-·]")
+
+
+def is_prompt_echo(text, prompt):
+    """整条字幕其实就是 initial_prompt 的一部分时，判定为提示词回声。
+
+    whisper 在语音很稀的短窗口里会把提示词本身当成转写结果吐出来（实测 19 秒窗口
+    只出一句"请逐字转写并正确断句。"），照原样烧进成片就是一行指令挂在画面上。
+    只在整条字幕是提示词子串时才丢，正常口播不可能逐字复述这句指令。
+    """
+    t = _ECHO_PUNCT.sub("", text or "")
+    p = _ECHO_PUNCT.sub("", prompt or "")
+    return bool(t) and bool(p) and t in p
+
+
 def build_cues(words, max_chars, max_lines=2, min_dur=0.7, tail=0.25):
     """把逐词时间轴重切成字幕条。
 
@@ -352,6 +367,8 @@ def main() -> int:
     words.sort(key=lambda x: x[0])
 
     cues = build_cues(words, max_chars)
+    echo = sum(1 for c in cues if is_prompt_echo("".join(c["lines"]), prompt))
+    cues = [c for c in cues if not is_prompt_echo("".join(c["lines"]), prompt)]
 
     if args.output:
         out_lines = []
@@ -385,7 +402,7 @@ def main() -> int:
         print(f"OK words={len(words)}")
 
     print(f"OK cues={len(cues)} words={len(words)} dropped_segments={dropped} "
-          f"max_chars={max_chars} lang={getattr(info, 'language', args.language)}")
+          f"prompt_echo={echo} max_chars={max_chars} lang={getattr(info, 'language', args.language)}")
     return 0
 
 
