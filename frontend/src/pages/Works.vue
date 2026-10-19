@@ -263,7 +263,7 @@ onUnmounted(() => clearInterval(timer))
     </template>
 
     <!-- 编辑弹窗 -->
-    <Modal v-if="editing" :title="'编辑作品 #' + editing.work.id" @close="editing = null">
+    <Modal v-if="editing" wide :title="'编辑作品 #' + editing.work.id" @close="editing = null">
       <div class="field-block">
         <span class="field-title">作品标题 *</span>
         <div class="title-row">
