@@ -106,25 +106,36 @@ public class ClipServiceImpl implements ClipService {
         Clip c = clipMapper.selectById(id);
         if (c == null) throw new BizException(404, "不存在");
         refuseIfAnalyzing(c.getSessionId());
+        // 先建作品（会校验原始录制还在），成功后才把片段标成已出片——顺序反过来的话，
+        // 建作品失败时片段已被改成 RENDERED，界面上就再也找不到"待出片"的它了
+        Work w = pipeline.makeWork(c);
         c.setStatus("RENDERED");
         clipMapper.updateById(c);
-        return pipeline.makeWork(c);
+        return w;
     }
 
     @Override
     public List<Work> batchMakeWork(List<Long> ids) {
         List<Work> made = new ArrayList<>();
         if (ids == null) return made;
+        int skipped = 0;
         for (Long id : ids) {
             Clip c = id == null ? null : clipMapper.selectById(id);
             if (c != null && "PENDING".equals(c.getStatus())) {
                 // 批量语义是"能做的做，做不了的跳过"，这里跳过而不是整批报错
                 if (analyzing(c.getSessionId())) continue;
-                c.setStatus("RENDERED");
-                clipMapper.updateById(c);
-                made.add(pipeline.makeWork(c));
+                try {
+                    Work w = pipeline.makeWork(c); // 源录像已被清理的会在这里抛异常
+                    c.setStatus("RENDERED");
+                    clipMapper.updateById(c);
+                    made.add(w);
+                } catch (BizException e) {
+                    skipped++;
+                    log.info("片段 {} 跳过：{}", id, e.getMessage());
+                }
             }
         }
+        if (skipped > 0) log.info("批量出片：{} 条成功，{} 条因原始录像缺失被跳过", made.size(), skipped);
         return made;
     }
 

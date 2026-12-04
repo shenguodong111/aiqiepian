@@ -594,6 +594,12 @@ public class PipelineServiceImpl implements PipelineService {
 
     @Override
     public Work makeWork(Clip clip) {
+        // 渲染端要拿会话的原始录制切段；录制文件已被清理/删除时先把话说清楚，
+        // 不要先插一条 DRAFT 再让 RENDER 失败停在"渲染中"（work 1112/1113 的来路）
+        RecordingSession srcSession = clip.getSessionId() == null ? null : sessionMapper.selectById(clip.getSessionId());
+        if (existingFile(srcSession == null ? null : srcSession.getFilePath()) == null) {
+            throw new BizException("该片段所属的原始录像已不在磁盘上，无法生成作品");
+        }
         String dir = settings.getStr("media_dir", "./media");
         String roomName = clip.getRoomName() != null && !clip.getRoomName().isEmpty()
                 ? clip.getRoomName() : "直播";
@@ -820,7 +826,22 @@ public class PipelineServiceImpl implements PipelineService {
     @Override
     public synchronized PipelineJob addJob(String jobType, String entityType, long entityId) {
         PipelineJob existing = activeJob(jobType, entityType, entityId);
-        if (existing != null) return existing; // 去重：同一实体同环节仅保留一个活跃 job（stop 端点与编排器下播检测可能双触发）
+        if (existing != null) {
+            // FAILED 也是 activeJob 的"活跃"：重试额度用尽的失败任务会永远挡在去重口，
+            // 调用方（如 work.export）已经把实体置成进行中，结果实体卡在 RENDERING 再也不会动
+            // （work 1112/1113 实测卡死）。手动/再次入队时把它重置成一枚新的 PENDING，
+            // 失败历史留在 log 里，重试计数重开。
+            if (!"FAILED".equals(existing.getStatus())) return existing; // 在排队/在跑：去重（stop 端点与编排器下播检测可能双触发）
+            existing.setStatus("PENDING");
+            existing.setProgress(0);
+            existing.setRetryCount(0);
+            existing.setStartedAt(null);
+            existing.setFinishedAt(null);
+            existing.setLog(nvl(existing.getLog()) + "；重新入队");
+            jobMapper.updateById(existing);
+            log.info("{} job={} 原为 FAILED，已重置为 PENDING 重新入队", jobType, existing.getId());
+            return existing;
+        }
         PipelineJob job = new PipelineJob();
         job.setJobType(jobType);
         job.setEntityType(entityType);

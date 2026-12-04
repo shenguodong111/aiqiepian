@@ -103,11 +103,33 @@ public class WorkServiceImpl implements WorkService {
     public Work export(long id) {
         Work w = workMapper.selectById(id);
         if (w == null) throw new BizException(404, "不存在");
+        ensureSourceAvailable(w);
         w.setStatus("RENDERING");
         w.setUpdatedAt(LocalDateTime.now());
         workMapper.updateById(w);
         pipeline.addJob("RENDER", "work", w.getId());
         return w;
+    }
+
+    /**
+     * 渲染要读原始录制：源文件不在盘上就不许把状态改成 RENDERING——
+     * 否则 job 失败后作品永远停在"渲染中"（work 1112/1113 实测如此）。
+     */
+    private void ensureSourceAvailable(Work w) {
+        File src = null;
+        if (w.getSourcePath() != null && !w.getSourcePath().isBlank()) {
+            src = new File(w.getSourcePath());
+        } else if (w.getClipId() != null) {
+            Clip c = clipMapper.selectById(w.getClipId());
+            RecordingSession s = (c == null || c.getSessionId() == null) ? null
+                    : sessionMapper.selectById(c.getSessionId());
+            if (s != null && s.getFilePath() != null && !s.getFilePath().isBlank()) {
+                src = new File(s.getFilePath());
+            }
+        }
+        if (src == null || !src.isFile() || src.length() == 0) {
+            throw new BizException("原始录像已不在磁盘上，无法渲染；这条作品可以直接删除");
+        }
     }
 
     @Override
