@@ -41,26 +41,32 @@ public class MediaController {
         return ApiResponse.ok(mediaService.stats());
     }
 
-    /** body {scope}，支持 published_recordings */
+    /**
+     * 清理「已剪辑完的原始录制」：删磁盘原始 mp4 并解除会话文件引用，会话/片段/成片记录保留，全表扫描不分页。
+     * body 可选 {dry_run:bool=false}——为 true 时只返回命中数与可回收量，供确认框先亮清单。
+     */
     @PostMapping("/cleanup")
     public ApiResponse<Map<String, Object>> cleanup(@RequestBody(required = false) Map<String, Object> body) {
-        return ApiResponse.ok(mediaService.cleanup(BodyUtils.str(body, "scope", null)));
+        return ApiResponse.ok(mediaService.cleanup(BodyUtils.boolVal(body, "dry_run", false)));
     }
 
-    /** 素材库按分类批量删除。body {category, ids:[..], force?:bool=false} */
+    /** 素材库按分类批量删除。body {category, ids:[..], all:bool=false, force?:bool=false}；all=true 时删该分类全部行（含翻页） */
     @PostMapping("/delete")
     public ApiResponse<Map<String, Object>> delete(@RequestBody Map<String, Object> body) {
         String category = BodyUtils.str(body, "category", null);
-        java.util.List<Long> ids = BodyUtils.longList(body, "ids");
+        java.util.List<Long> ids = BodyUtils.boolVal(body, "all", false)
+                ? mediaService.visibleIds(category) : BodyUtils.longList(body, "ids");
         boolean force = BodyUtils.boolVal(body, "force", false);
         return ApiResponse.ok(mediaService.deleteSelected(category, ids, force));
     }
 
-    /** 删除影响预览（确认框用它显示连带删除量）。body {category, ids:[..]} */
+    /** 删除影响预览（确认框用它显示连带删除量）。body {category, ids:[..]} 或 {category, all:true} */
     @PostMapping("/delete-impact")
     public ApiResponse<Map<String, Object>> deleteImpact(@RequestBody Map<String, Object> body) {
-        return ApiResponse.ok(mediaService.deleteImpact(
-                BodyUtils.str(body, "category", null), BodyUtils.longList(body, "ids")));
+        String category = BodyUtils.str(body, "category", null);
+        java.util.List<Long> ids = BodyUtils.boolVal(body, "all", false)
+                ? mediaService.visibleIds(category) : BodyUtils.longList(body, "ids");
+        return ApiResponse.ok(mediaService.deleteImpact(category, ids));
     }
 
     /**

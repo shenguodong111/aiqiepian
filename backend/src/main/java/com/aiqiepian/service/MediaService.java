@@ -21,6 +21,9 @@ public interface MediaService {
      */
     Map<String, Object> deleteSelected(String category, List<Long> ids, boolean force);
 
+    /** 该分类当前真实可见（磁盘上有文件）的全部行 id，不受分页影响——"一键删除本分类全部"用它取范围 */
+    List<Long> visibleIds(String category);
+
     /** 删除影响预览：勾选这些行实际会连带删除多少会话/片段/作品（含其中已发布的条数）与字节 */
     Map<String, Object> deleteImpact(String category, List<Long> ids);
 
@@ -33,8 +36,14 @@ public interface MediaService {
      */
     File resolveStream(String type, long id);
 
-    /** 清理已发布成片的原始录制（本期仅移除记录，不真删盘） */
-    Map<String, Object> cleanup(String scope);
+    /**
+     * 清理「已剪辑完的原始录制」：一场录像只要已经产出过成片文件，它的原始 mp4 就可以回收。
+     * 删磁盘文件 + 解除会话行的文件引用，会话/片段/成片记录一律保留；全表扫描，与素材库分页无关。
+     *
+     * @param dryRun true 时只统计并返回清单，不动任何文件（供确认框先亮明影响再执行）
+     * @return candidates / removed_sessions / freed_bytes / kept_unclipped / kept_recording / locked_works / items / dry_run
+     */
+    Map<String, Object> cleanup(boolean dryRun);
 
     /**
      * 一键清理冗余：每个会话仅保留评分最高的前 keepPerSession 个片段（多余片段连同其作品、审核/发布记录、磁盘文件一并删除），

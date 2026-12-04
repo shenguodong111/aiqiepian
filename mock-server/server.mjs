@@ -578,14 +578,15 @@ const server = http.createServer(async (req, res) => {
     }
   }
   // 素材
+  const mediaRows = (cat) => ({
+    recordings: db.sessions.map(s => ({ name: s.file_path?.split('/').pop(), path: s.file_path, size_bytes: s.file_size_bytes, created_at: s.started_at, ref: { type: 'session', id: s.id } })),
+    clips: db.clips.filter(c => c.file_path).map(c => ({ name: c.file_path.split('/').pop(), path: c.file_path, size_bytes: c.duration_sec * 300_000, created_at: c.created_at, ref: { type: 'clip', id: c.id } })),
+    subtitles: db.works.filter(w => w.subtitle_enabled).map(w => ({ name: `work_${w.id}.srt`, path: `${db.settings.media_dir}/subtitles/work_${w.id}.srt`, size_bytes: rnd(2000, 40000), created_at: w.created_at, ref: { type: 'work', id: w.id } })),
+    covers: db.works.map(w => ({ name: w.cover_path?.split('/').pop(), path: w.cover_path, size_bytes: rnd(50000, 300000), created_at: w.created_at, ref: { type: 'work', id: w.id } })),
+    works: db.works.filter(w => w.output_path).map(w => ({ name: w.output_path.split('/').pop(), path: w.output_path, size_bytes: rnd(5_000_000, 200_000_000), created_at: w.updated_at, ref: { type: 'work', id: w.id } }))
+  }[cat] || [])
   if (api === '/media' && req.method === 'GET') {
-    const cat = q.category || 'recordings'
-    const map = { recordings: db.sessions.map(s => ({ name: s.file_path?.split('/').pop(), path: s.file_path, size_bytes: s.file_size_bytes, created_at: s.started_at, ref: { type: 'session', id: s.id } })),
-      clips: db.clips.filter(c => c.file_path).map(c => ({ name: c.file_path.split('/').pop(), path: c.file_path, size_bytes: c.duration_sec * 300_000, created_at: c.created_at, ref: { type: 'clip', id: c.id } })),
-      subtitles: db.works.filter(w => w.subtitle_enabled).map(w => ({ name: `work_${w.id}.srt`, path: `${db.settings.media_dir}/subtitles/work_${w.id}.srt`, size_bytes: rnd(2000, 40000), created_at: w.created_at, ref: { type: 'work', id: w.id } })),
-      covers: db.works.map(w => ({ name: w.cover_path?.split('/').pop(), path: w.cover_path, size_bytes: rnd(50000, 300000), created_at: w.created_at, ref: { type: 'work', id: w.id } })),
-      works: db.works.filter(w => w.output_path).map(w => ({ name: w.output_path.split('/').pop(), path: w.output_path, size_bytes: rnd(5_000_000, 200_000_000), created_at: w.updated_at, ref: { type: 'work', id: w.id } })) }
-    return ok(res, page(map[cat] || [], q))
+    return ok(res, page(mediaRows(q.category || 'recordings'), q))
   }
   if (api === '/media/stats' && req.method === 'GET') {
     const rec = db.sessions.reduce((a, s) => a + (s.file_size_bytes || 0), 0)
@@ -593,18 +594,38 @@ const server = http.createServer(async (req, res) => {
     return ok(res, { recordings_bytes: rec, works_bytes: wrk, subtitles_bytes: db.works.length * 20_000, covers_bytes: db.works.length * 150_000, total_bytes: rec + wrk })
   }
   if (api === '/media/cleanup' && req.method === 'POST') {
-    // 清理“已发布成片的原始录制”：会话 → 片段 → 已发布作品，命中的会话记录移除（模拟标记删除，不真删盘）
-    const publishedWorkIds = new Set(db.works.filter(w => w.status === 'PUBLISHED').map(w => w.id))
-    const clipBySession = new Map()
-    for (const c of db.clips) { if (!clipBySession.has(c.session_id)) clipBySession.set(c.session_id, new Set()); clipBySession.get(c.session_id).add(c.id) }
-    const doomed = new Set()
-    for (const [sid, clipIds] of clipBySession) if ([...clipIds].some(id => publishedWorkIds.has(id))) doomed.add(sid)
-    db.sessions = db.sessions.filter(s => !doomed.has(s.id))
-    return ok(res, { removed_sessions: doomed.size })
+    // 清理「已剪辑完的原始录制」：会话 → 片段 → 已产出成片的作品的映射，命中的会话解除文件引用（记录保留）
+    // dry_run=true 只回清单与体积，供确认框先亮明影响；与后端真实现同语义、同字段
+    const sessionOfClip = new Map(db.clips.map(c => [c.id, c.session_id]))
+    const clipped = new Map()   // 会话 → 还能重剪的作品数（待审片/待发布/上传中）
+    for (const w of db.works) {
+      if (!w.output_path) continue
+      const sid = sessionOfClip.get(w.clip_id)
+      if (sid == null) continue
+      if (!clipped.has(sid)) clipped.set(sid, 0)
+      if (['PENDING_REVIEW', 'APPROVED', 'PUBLISHING'].includes(w.status)) clipped.set(sid, clipped.get(sid) + 1)
+    }
+    let candidates = 0, freed = 0, keptUnclipped = 0, keptRecording = 0, locked = 0
+    const items = []
+    for (const s of db.sessions) {
+      if (!s.file_path) continue
+      if (s.status !== 'FINISHED') { keptRecording++; continue }
+      if (!clipped.has(s.id)) { keptUnclipped++; continue }
+      candidates++; freed += s.file_size_bytes || 0; locked += clipped.get(s.id) || 0
+      if (items.length < 8) items.push({ path: s.file_path, size_bytes: s.file_size_bytes || 0 })
+      if (!body.dry_run) { s.file_path = null; s.file_size_bytes = 0 }
+    }
+    return ok(res, {
+      scope: 'clipped_recordings', dry_run: !!body.dry_run, candidates,
+      removed_sessions: body.dry_run ? 0 : candidates, removed: body.dry_run ? 0 : candidates,
+      freed_bytes: freed, kept_unclipped: keptUnclipped, kept_recording: keptRecording,
+      locked_works: locked, items,
+    })
   }
   if (api === '/media/delete' && req.method === 'POST') {
     const cat = body.category
-    const ids = new Set((body.ids || []).map(Number))
+    // all=true：删该分类全部行（含翻页），范围与素材库列表一致
+    const ids = new Set((body.all ? mediaRows(cat).map(r => r.ref.id) : (body.ids || [])).map(Number))
     const force = !!body.force
     let removed = 0, removedWorks = 0, removedClips = 0, skipped = 0, freed = 0
     const sizeOf = (w) => w.output_path ? 80_000_000 : 0
@@ -657,7 +678,7 @@ const server = http.createServer(async (req, res) => {
   // 删除影响预览：确认框用它显示"勾 N 行实际会连带删掉多少片段/作品"
   if (api === '/media/delete-impact' && req.method === 'POST') {
     const cat = body.category
-    const ids = new Set((body.ids || []).map(Number))
+    const ids = new Set((body.all ? mediaRows(cat).map(r => r.ref.id) : (body.ids || [])).map(Number))
     let sessions = 0, clips = 0, works = 0, published = 0, bytes = 0
     const worksOfClip = (cid) => db.works.filter(w => w.clip_id === cid)
     if (cat === 'recordings') {

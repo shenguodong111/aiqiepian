@@ -45,6 +45,12 @@ public class MediaServiceImpl implements MediaService {
      */
     private static final Set<String> IN_HUMAN_FLOW = Set.of("PENDING_REVIEW", "APPROVED", "PUBLISHING", "PUBLISHED");
 
+    /**
+     * 还回得去渲染台的作品状态：这些成片点「保存并重剪」要重新读原始录像。
+     * 清理原始录制时它们是唯一真正的代价——成片本身不受影响，只是不能再改标题重烧、不能重选段落。
+     */
+    private static final Set<String> RE_EDITABLE = Set.of("PENDING_REVIEW", "APPROVED", "PUBLISHING");
+
     private final RecordingSessionMapper sessionMapper;
     private final WorkMapper workMapper;
     private final ClipMapper clipMapper;
@@ -63,6 +69,20 @@ public class MediaServiceImpl implements MediaService {
 
     @Override
     public PageResult<Map<String, Object>> list(String category, Integer page, Integer size) {
+        return PageResult.of(rows(category), page, size);
+    }
+
+    @Override
+    public List<Long> visibleIds(String category) {
+        List<Long> ids = new ArrayList<>();
+        for (Map<String, Object> row : rows(category)) {
+            if (row.get("ref") instanceof Map<?, ?> ref && ref.get("id") instanceof Number n) ids.add(n.longValue());
+        }
+        return ids;
+    }
+
+    /** 素材库某分类「磁盘上真实存在」的全部行（未分页）——界面分页只影响显示，不影响清理/删除范围 */
+    private List<Map<String, Object>> rows(String category) {
         String dir = settings.getStr("media_dir", "./media");
         List<Map<String, Object>> list = new ArrayList<>();
         String cat = category == null || category.isEmpty() ? "recordings" : category;
@@ -110,7 +130,7 @@ public class MediaServiceImpl implements MediaService {
             }
             default -> { }
         }
-        return PageResult.of(list, page, size);
+        return list;
     }
 
     @Override
@@ -373,37 +393,66 @@ public class MediaServiceImpl implements MediaService {
     }
 
     /**
-     * 需求文档 P8-03：清理"已发布成片的原始录制"。此处移除记录并删除磁盘原始录制文件。
+     * 清理「已剪辑完的原始录制」（取代需求文档 P8-03 的"仅已发布"口径）。
+     *
+     * <p>判定：这场录像派生出的作品里，至少有一支的成片文件已经在磁盘上产出 → 原始 mp4 就没用了。
+     * 过去只认 PUBLISHED，而绝大多数作品停在待审片，于是素材库 36 个文件点一次按钮一个都没回收。
+     * 这里全表扫描，与界面分页无关；删的是磁盘文件并解除会话行的文件引用，
+     * 会话、片段、成片、审核与发布记录全部保留（录像列表还在，只是没有源文件）。
      */
     @Override
-    public Map<String, Object> cleanup(String scope) {
-        int removed = 0;
-        long freed = 0;
-        if (scope == null || "published_recordings".equals(scope)) {
-            Set<Long> sessionIds = new HashSet<>();
-            List<Work> published = workMapper.selectList(Wrappers.<Work>lambdaQuery().eq(Work::getStatus, "PUBLISHED"));
-            for (Work w : published) {
-                Clip c = w.getClipId() == null ? null : clipMapper.selectById(w.getClipId());
-                if (c != null && c.getSessionId() != null) sessionIds.add(c.getSessionId());
-            }
-            for (Long sid : sessionIds) {
-                RecordingSession s = sessionMapper.selectById(sid);
-                if (s != null && "FINISHED".equals(s.getStatus()) && s.getFilePath() != null) {
-                    File f = existing(s.getFilePath());
-                    if (f != null && deleteNow(f)) freed += f.length();
-                    sessionMapper.update(null, Wrappers.<RecordingSession>lambdaUpdate()
-                            .set(RecordingSession::getFilePath, null)
-                            .set(RecordingSession::getFileSizeBytes, 0L)
-                            .eq(RecordingSession::getId, sid));
-                    removed++;
-                }
-            }
+    public Map<String, Object> cleanup(boolean dryRun) {
+        Map<Long, Long> sessionOfClip = new HashMap<>();
+        for (Clip c : clipMapper.selectList(null)) {
+            if (c.getId() != null && c.getSessionId() != null) sessionOfClip.put(c.getId(), c.getSessionId());
         }
+        // 会话 → 已产出的成片数 / 还能重剪的作品数（待审片、待发布、上传中：点「保存并重剪」要用原始录像）
+        Set<Long> clippedSessions = new HashSet<>();
+        Map<Long, Integer> reEditable = new HashMap<>();
+        for (Work w : workMapper.selectList(null)) {
+            if (existing(w.getOutputPath()) == null) continue;
+            Long sid = w.getClipId() == null ? null : sessionOfClip.get(w.getClipId());
+            if (sid == null) continue;
+            clippedSessions.add(sid);
+            if (RE_EDITABLE.contains(w.getStatus())) reEditable.merge(sid, 1, Integer::sum);
+        }
+
+        int hits = 0, removed = 0, keptUnclipped = 0, keptRecording = 0, lockedWorks = 0;
+        long freed = 0;
+        List<Map<String, Object>> items = new ArrayList<>();
+        for (RecordingSession s : sessionMapper.selectList(
+                Wrappers.<RecordingSession>lambdaQuery().orderByDesc(RecordingSession::getId))) {
+            File f = existing(s.getFilePath());
+            if (f == null) continue;
+            if (!"FINISHED".equals(s.getStatus())) { keptRecording++; continue; }   // 还在录/未收尾的不碰
+            if (!clippedSessions.contains(s.getId())) { keptUnclipped++; continue; } // 还没剪出成片 → 留着
+            long len = f.length();
+            hits++;
+            freed += len;
+            lockedWorks += reEditable.getOrDefault(s.getId(), 0);
+            if (items.size() < 8) items.add(entry(f, s.getStartedAt(), new Ref("session", s.getId()))); // 删完就读不到体积了，先留档
+            if (dryRun) continue;
+            if (!deleteNow(f)) continue;   // 被占用没删掉：留着引用，下次还能看见它
+            sessionMapper.update(null, Wrappers.<RecordingSession>lambdaUpdate()
+                    .set(RecordingSession::getFilePath, null)
+                    .set(RecordingSession::getFileSizeBytes, 0L)
+                    .eq(RecordingSession::getId, s.getId()));
+            // 弹幕 jsonl 故意保留：会话行与片段还在，它是「弹幕统计」列和重新分析的唯一依据，且整库才 1MB
+            removed++;
+        }
+
         Map<String, Object> m = new LinkedHashMap<>();
-        m.put("scope", scope == null ? "published_recordings" : scope);
-        m.put("removed", removed);
+        m.put("scope", "clipped_recordings");
+        m.put("dry_run", dryRun);
+        m.put("candidates", hits);
         m.put("removed_sessions", removed);
         m.put("freed_bytes", freed);
+        m.put("kept_unclipped", keptUnclipped);
+        m.put("kept_recording", keptRecording);
+        m.put("locked_works", lockedWorks);
+        m.put("items", items);
+        log.info("审计清理[已剪辑完的原始录制] {} 场命中，回收={}（待审可重剪作品 {} 支）；保留：未出片 {} 场、录制中 {} 场；执行={} 实清={} 场",
+                hits, humanBytes(freed), lockedWorks, keptUnclipped, keptRecording, !dryRun, removed);
         return m;
     }
 

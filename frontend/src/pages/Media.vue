@@ -28,14 +28,19 @@ const stats = ref(null)
 const cleanupModal = ref(false)
 const cleaning = ref(false)
 
-// 勾选 + 批量删除（按当前分类）
+// 勾选 + 批量删除（按当前分类）。没勾选时按钮就是"删本分类全部"，范围由后端按全表算，不受分页限制
 const selected = ref(new Set())
 const delModal = ref(false)
 const delForce = ref(false)
 const deleting = ref(false)
+const delAll = computed(() => selected.value.size === 0)
+const delCount = computed(() => delAll.value ? total.value : selected.value.size)
+const delBytes = computed(() => delAll.value ? (CAT_BYTES[cat.value] && stats.value ? stats.value[CAT_BYTES[cat.value]] : 0) : selectedBytes.value)
 // 删除影响预览：勾选 N 行实际会连带删掉多少片段/作品（后端 /media/delete-impact 算好了再显示）
 const impact = ref(null)
 const CAT_LABEL = { recordings: '原始录制', clips: '片段', subtitles: '字幕', covers: '封面', works: '成片' }
+// 「删除本分类全部」按钮上先给个体积估计（来自 /media/stats，确认框里的才是精确值）
+const CAT_BYTES = { recordings: 'recordings_bytes', works: 'works_bytes', subtitles: 'subtitles_bytes', covers: 'covers_bytes' }
 const selectedBytes = computed(() => files.value.reduce((s, f) => selected.value.has(f.ref?.id) ? s + (f.size_bytes || 0) : s, 0))
 // 预览里"会被连带删掉的作品数"：已发布的在不勾强制时受保护，不计入
 const impactWorkCount = computed(() => {
@@ -47,17 +52,18 @@ const allChecked = computed(() => files.value.length > 0 && files.value.every(f 
 function toggleCheck(id) { const s = new Set(selected.value); s.has(id) ? s.delete(id) : s.add(id); selected.value = s }
 function toggleAll() { selected.value = allChecked.value ? new Set() : new Set(files.value.filter(f => f.ref).map(f => f.ref.id)) }
 function clearSelection() { selected.value = new Set() }
-function askDelete() { if (!selected.value.size) return; delForce.value = false; impact.value = null; delModal.value = true; loadImpact() }
+function askDelete() { if (!delCount.value) return; delForce.value = false; impact.value = null; delModal.value = true; loadImpact() }
 async function loadImpact() {
   try {
-    impact.value = await http.post('/media/delete-impact', { category: cat.value, ids: [...selected.value] }, { silent: true })
+    impact.value = await http.post('/media/delete-impact',
+      { category: cat.value, ids: [...selected.value], all: delAll.value }, { silent: true })
   } catch { impact.value = null }
 }
 async function doDelete() {
   deleting.value = true
   try {
-    const ids = [...selected.value]
-    const d = await http.post('/media/delete', { category: cat.value, ids, force: delForce.value })
+    const d = await http.post('/media/delete',
+      { category: cat.value, ids: [...selected.value], all: delAll.value, force: delForce.value })
     const mb = d?.freed_bytes ? (d.freed_bytes / 1048576).toFixed(1) : '0'
     let msg = `已删除 ${d?.removed ?? 0} 项，回收 ${mb} MB`
     if (d?.removed_works) msg += `（含 ${d.removed_works} 个作品）`
@@ -110,14 +116,25 @@ function play(f) {
   playFile.value = { type: t, id: f.ref.id, label: f.name || '预览' }
 }
 
-async function openCleanup() { cleanupModal.value = true }
-async function doCleanup() {
+// 清理预览：先问后端"会清掉哪些、能回收多少"，确认框里显示真实数字，再一点击穿执行
+const cleanupPreview = ref(null)
+const applying = ref(false)
+async function openCleanup() {
+  cleanupModal.value = true
+  cleanupPreview.value = null
   cleaning.value = true
   try {
-    const d = await http.post('/media/cleanup', { scope: 'published_recordings' })
-    toast.success(`清理完成，已标记移除 ${d?.removed_sessions ?? 0} 个已发布成片的原始录制`)
+    cleanupPreview.value = await http.post('/media/cleanup', { dry_run: true }, { silent: true })
+  } catch { cleanupPreview.value = null } finally { cleaning.value = false }
+}
+async function doCleanup() {
+  applying.value = true
+  try {
+    const d = await http.post('/media/cleanup', { dry_run: false })
+    const gb = (d?.freed_bytes ? d.freed_bytes / 1073741824 : 0).toFixed(2)
+    toast.success(`已清理 ${d?.removed_sessions ?? 0} 场已剪辑完的原始录制，回收 ${gb} GB`)
   } catch { /* http 已 toast */ } finally {
-    cleaning.value = false
+    applying.value = false
     cleanupModal.value = false
     load(true)
     loadStats()
@@ -149,8 +166,8 @@ onMounted(() => { load(); loadStats() })
         <button v-for="c in CATS" :key="c.key" :class="{ active: cat === c.key }" @click="switchCat(c.key)">{{ c.label }}</button>
       </div>
       <span style="flex: 1"></span>
-      <button class="btn danger" :disabled="!selected.size" @click="askDelete">删除所选（{{ selected.size }}{{ selected.size ? ' · ' + fmtBytes(selectedBytes) : '' }}）</button>
-      <button class="btn danger ghost" @click="openCleanup">清理已发布成片的原始录制</button>
+      <button class="btn danger" :disabled="!delCount" @click="askDelete">{{ delAll ? '一键删除本分类全部' : '删除所选' }}（{{ delCount }}{{ delBytes ? ' · ' + fmtBytes(delBytes) : '' }}）</button>
+      <button class="btn danger ghost" @click="openCleanup">清理已剪辑完的原始录制</button>
     </div>
 
     <LoadingBlock v-if="loading" />
@@ -185,7 +202,9 @@ onMounted(() => { load(); loadStats() })
 
     <!-- 批量删除二次确认 -->
     <Modal v-if="delModal" title="删除确认" @close="delModal = false">
-      <p style="margin-bottom: 8px">将删除所选 <b>{{ selected.size }}</b> 个<b>{{ CAT_LABEL[cat] }}</b>文件，回收约 <b class="num">{{ fmtBytes(selectedBytes) }}</b>。此操作不可恢复。</p>
+      <p style="margin-bottom: 8px">
+        将删除<b>{{ delAll ? `本分类全部 ${delCount} 项（含翻页，不只当前页）` : `所选 ${delCount} 个` }}</b><b>{{ CAT_LABEL[cat] }}</b>文件，回收约 <b class="num">{{ fmtBytes(delBytes) }}</b>。此操作不可恢复。
+      </p>
       <p v-if="impact" class="impact-line" :class="{ warn: impactWorkCount > 0 && delForce }">
         <template v-if="cat==='recordings'">
           <template v-if="!delForce">影响：原始录像文件删除后，会话记录、{{ impact.clips || 0 }} 个已分析片段、{{ impact.works || 0 }} 个作品<b>全部保留</b>（之后可对同一场录像重新分析）。</template>
@@ -213,19 +232,40 @@ onMounted(() => { load(); loadStats() })
       </div>
     </Modal>
 
-    <!-- 清理二次确认 -->
-    <Modal v-if="cleanupModal" title="清理确认" @close="cleanupModal = false">
-      <p style="margin-bottom: 10px">将清理以下<b>录制原始文件</b>（对应作品已发布的会话），本期仅标记删除并移除记录，不真实删除磁盘文件：</p>
-      <div class="clean-list">
-        <div v-if="!files.length" class="hint">当前分类无文件</div>
-        <div v-for="(f, i) in files.slice(0, 8)" :key="i" class="clean-item">
-          <span class="trunc">{{ f.path }}</span><span class="num hint">{{ fmtBytes(f.size_bytes) }}</span>
+    <!-- 清理二次确认：数字来自后端 dry_run 预览（全表算，不受分页影响） -->
+    <Modal v-if="cleanupModal" title="清理已剪辑完的原始录制" @close="cleanupModal = false">
+      <LoadingBlock v-if="cleaning && !cleanupPreview" />
+      <template v-else-if="cleanupPreview">
+        <p style="margin-bottom: 8px">
+          命中 <b class="num">{{ cleanupPreview.candidates ?? 0 }}</b> 场原始录制，可回收
+          <b class="num">{{ fmtBytes(cleanupPreview.freed_bytes || 0) }}</b>。
+          判定标准是这场录像<b>已经剪出过成片</b>（成片文件在磁盘上），不再要求已发布。
+        </p>
+        <p style="margin-bottom: 8px">
+          只删磁盘上的原始 mp4：会话记录、片段分析结果、成片、审核与发布记录<b>全部保留</b>，录像列表照常能看，只是不再有源文件。
+        </p>
+        <p v-if="cleanupPreview.locked_works" class="impact-line warn" style="margin-bottom: 8px">
+          注意：其中 <b>{{ cleanupPreview.locked_works }}</b> 支成片还停在待审片/待发布，删掉原始录制后<b>不能再用「保存并重剪」</b>（标题条、字幕、选段都要重烧），只能直接发布现有成片。
+        </p>
+        <p class="hint" style="margin-bottom: 10px">
+          保留不动：尚未剪出成片 <b class="num">{{ cleanupPreview.kept_unclipped ?? 0 }}</b> 场、正在录制 <b class="num">{{ cleanupPreview.kept_recording ?? 0 }}</b> 场。
+        </p>
+        <div class="clean-list">
+          <div v-if="!(cleanupPreview.items || []).length" class="hint">没有可清理的原始录制</div>
+          <div v-for="(it, i) in cleanupPreview.items || []" :key="i" class="clean-item">
+            <span class="trunc">{{ it.path }}</span><span class="num hint">{{ fmtBytes(it.size_bytes) }}</span>
+          </div>
+          <div v-if="(cleanupPreview.candidates || 0) > (cleanupPreview.items || []).length" class="hint">
+            … 等共 {{ cleanupPreview.candidates }} 场
+          </div>
         </div>
-        <div v-if="files.length > 8" class="hint">… 等共 {{ total }} 个文件</div>
-      </div>
+      </template>
+      <p v-else class="hint" style="margin-bottom: 10px">预览失败，请重试（后端未返回清理清单）。</p>
       <div class="modal-foot">
         <button class="btn ghost" @click="cleanupModal = false">取消</button>
-        <button class="btn danger" :disabled="cleaning" @click="doCleanup">{{ cleaning ? '清理中…' : '确认清理' }}</button>
+        <button class="btn danger" :disabled="cleaning || applying || !(cleanupPreview && cleanupPreview.candidates)" @click="doCleanup">
+          {{ applying ? '清理中…' : `确认清理（${cleanupPreview?.candidates ?? 0} 场 · ${fmtBytes((cleanupPreview?.freed_bytes) || 0)}）` }}
+        </button>
       </div>
     </Modal>
   </div>
