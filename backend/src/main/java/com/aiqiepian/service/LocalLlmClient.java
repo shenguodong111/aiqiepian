@@ -215,6 +215,10 @@ public class LocalLlmClient {
             ObjectNode body = MAPPER.createObjectNode();
             body.put("model", visionModel());
             body.put("stream", false);
+            // qwen3.5 这类思考型模型默认先写几百 token 的推理再给正文：本机 CPU 实测 51s/帧，
+            // 且 num_predict 用完时 content 会是空串。判读只需要一行结论，关掉思考后 20s/帧、
+            // 正文直接落在 content（实测 qwen3.5:2b 能认出 MOBA 界面与比分）。非思考模型忽略该字段。
+            body.put("think", false);
             ObjectNode options = body.putObject("options");
             options.put("num_ctx", VISION_NUM_CTX);
             options.put("num_predict", VISION_NUM_PREDICT);
