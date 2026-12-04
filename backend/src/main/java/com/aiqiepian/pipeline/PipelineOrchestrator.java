@@ -421,6 +421,18 @@ public class PipelineOrchestrator {
                 j.setRetryCount(nz(j.getRetryCount()) + 1);
                 j.setProgress(0);
             }
+            if ("FAILED".equals(j.getStatus()) && nz(j.getRetryCount()) >= maxRetry
+                    && "RENDER".equals(j.getJobType()) && "work".equals(j.getEntityType())) {
+                // 渲染重试耗尽：作品还挂着"渲染中"就永远不动了（work 1112/1113）。放回草稿，
+                // 用户可以重新导出（addJob 会把 FAILED 重置为 PENDING），也可以直接删除。
+                Work stuck = workMapper.selectById(j.getEntityId());
+                if (stuck != null && "RENDERING".equals(stuck.getStatus())) {
+                    stuck.setStatus("DRAFT");
+                    stuck.setUpdatedAt(LocalDateTime.now());
+                    workMapper.updateById(stuck);
+                    log.info("RENDER job {} 重试耗尽，work {} 回置为草稿", j.getId(), stuck.getId());
+                }
+            }
             if ("PENDING".equals(j.getStatus())) {
                 Integer cap = switch (j.getJobType()) {
                     case "ANALYZE" -> limitAnalyze;
